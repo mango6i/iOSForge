@@ -26,6 +26,11 @@ def candidates(root: Path) -> tuple[list[Path], list[Path]]:
             text = (folder / "Makefile").read_text(encoding="utf-8", errors="replace")
             if "THEOS" in text:
                 plugins.append(folder)
+    # A Theos aggregate project's preference bundles are built by its root
+    # Makefile. They are not independent upload projects. Siblings remain
+    # separate candidates and still require an explicit selection.
+    plugin_set = set(plugins)
+    plugins = [path for path in plugins if not any(parent in plugin_set for parent in path.parents)]
     # A CocoaPods workspace is the entry point instead of its adjacent project.
     workspace_parents = {path.parent for path in projects if path.suffix == ".xcworkspace"}
     projects = [path for path in projects if path.suffix == ".xcworkspace" or path.parent not in workspace_parents]

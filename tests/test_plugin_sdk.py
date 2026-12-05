@@ -5,9 +5,26 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from iosforge.plugin import patched_sdk, _build_package
 from iosforge.process import BuildError
+from iosforge.discovery import candidates
 
 
 class PatchedSDKTests(unittest.TestCase):
+    def test_preference_subproject_belongs_to_theos_parent(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'Makefile').write_text('include $(THEOS)/makefiles/common.mk\nSUBPROJECTS += preferences\n')
+            (root / 'preferences').mkdir()
+            (root / 'preferences/Makefile').write_text('include $(THEOS)/makefiles/common.mk\n')
+            self.assertEqual(candidates(root)[0], [root.resolve()])
+
+    def test_sibling_theos_projects_are_still_distinct(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ['One', 'Two']:
+                (root / name).mkdir()
+                (root / name / 'Makefile').write_text('include $(THEOS)/makefiles/common.mk\n')
+            self.assertEqual(set(candidates(root)[0]), {root.resolve() / 'One', root.resolve() / 'Two'})
+
     def test_only_patched_sdk_is_selected_not_newer_stock_sdk(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

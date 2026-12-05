@@ -21,7 +21,7 @@
     "iosforge/cli.py": "d45ca452c3bc78351c9c805239550b01d313ca4fbfdf27c86bfc22e601c4f5c6",
     "iosforge/dependencies.py": "4700ac357d65123e52aabdfc6bdaf6d801031bb1ff38fa3fb69ef92011364851",
     "iosforge/diagnostics.py": "a722ef241094ab7e7af4675e1d5a109421638155cdcc63dd205999b65de48dcc",
-    "iosforge/discovery.py": "ab7af90da2b90e673544ec78dc7736f13d32b1a4b8851023d6f5064c861ebc72",
+    "iosforge/discovery.py": "b08a5ca644a38ad997e253da0c9c36123ccf1fb504ebccd7aa8bba4581d0e7c5",
     "iosforge/doctor.py": "4b7128849ac7520ec284b72b38399ad0feeaf85f20161759bc6a3bac77619070",
     "iosforge/ipa.py": "14ba4473f333259f92765075edde7affc904d3618286ad1eaa87f9edfe3f878e",
     "iosforge/manifest.py": "8dae6c822ae29ebf659a7eb56997696e806e06585b36d2af28c8332b27cfa1c7",
