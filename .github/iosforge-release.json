@@ -11,7 +11,7 @@
     ".github/workflows/build.yml": "108ac3c28459485e1f33278f05f8ad4450c20c8d0d06377152f7c20a3ea2b733",
     ".github/workflows/cleanup.yml": "a2ab69d9c72c38a84c12d724da71a1b0cd5f56594b8852677bf7d91fa3495e12",
     ".github/workflows/environment.yml": "f45e4328072f7baaf96968a488f42300564bfab5fce06f02d07c064083139724",
-    ".github/workflows/pages.yml": "febd69b0e2cd311ceb83f3edc9fe5c2c63aca4ced266124de180224fb4a4d53e",
+    ".github/workflows/pages.yml": "e3501663181d5704635589fb867431714acd19d66be2c06fa5b6791af1fa8d96",
     ".github/workflows/upstream-sync.yml": "2cca3521b6ab9d1ab20ac193abe6d8f050e8128046ba65a86ab180a2d7cc0ce4",
     "iosforge/__init__.py": "b3aab70475b642b36771ee9944824a550534834fb64e110c24d8934898609459",
     "iosforge/__main__.py": "935a1c1166b0c1ea35a82256345000bf2c73ded718d77773bc27a71ecce28f7d",
