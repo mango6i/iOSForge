@@ -7,6 +7,7 @@ on:
       - 'web/source-upload.js'
       - 'web/app.js'
       - 'web/host-context.js'
+      - 'web/build-logs.js'
       - '.github/scripts/cleanup.py'
       - '.github/scripts/publish_outputs.py'
       - '.github/workflows/build.yml'
@@ -57,3 +58,21 @@ jobs:
           python -m pip install -e .
       - name: Build and inspect actual default and custom IPA with extension
         run: python tests/macos_bundle.py
+  diagnostic-log-transport:
+    needs: regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Read actual completed job logs through the diagnostic downloader
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python tests/check_log_transport.py

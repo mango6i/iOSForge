@@ -193,3 +193,23 @@ jobs:
           IOSFORGE_BUILD_TYPE: ${{ inputs.build_type || 'auto' }}
           IOSFORGE_SOURCE_DIRECTORY: ${{ inputs.source_directory }}
         run: python3 .github/scripts/publish_outputs.py --output-dir dist
+  build-diagnostics:
+    name: Collect build failure details
+    needs: [detect-source, build-plugin, build-ipa]
+    if: failure() && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Save actual errors for the web log viewer
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IOSFORGE_REPOSITORY: ${{ github.repository }}
+          IOSFORGE_BRANCH: ${{ github.ref_name }}
+          IOSFORGE_RUN_ID: ${{ github.run_id }}
+        run: python -m iosforge.diagnostics

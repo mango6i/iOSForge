@@ -1,7 +1,7 @@
 /* Viewer for GitHub build logs and the repository's current-day cleanup record. */
 (() => {
   "use strict";
-  const errorPattern = /\berror\b|fatal|exception|traceback|undefined symbols|ld:|\bfailed\b|失败|错误/i;
+  const errorPattern = /\berror\b|fatal|exception|traceback|undefined (?:symbols|reference)|ld:|\bfailed\b|失败|错误|(?:g?make(?:\[\d+\])?:).*\*\*\*|no rule to make target|missing separator|cannot find|not found|dpkg[^\n]*:/i;
   const labels = { queued: "排队中", waiting: "等待中", in_progress: "执行中", completed: "已结束", success: "成功", failure: "失败", cancelled: "已取消", skipped: "已跳过", timed_out: "超时", action_required: "需要处理" };
   function clean(value, token = "") {
     let text = String(value || "");
@@ -45,7 +45,7 @@
   function create({ onCleanupStatus } = {}) {
     const q = selector => document.querySelector(selector);
     const output = q("#logs-output"), jobSelect = q("#logs-job"), notice = q("#logs-notice");
-    let context = null, run = null, jobs = [], entries = [], documents = new Map(), cleanupRuns = [], cleanupRecord = null, cleanupWorkflowState = "", cleanupError = "", epoch = 0, paused = false, busy = false, lastSync = 0, lastState = "", controllers = new Set();
+    let context = null, run = null, jobs = [], entries = [], documents = new Map(), diagnostics = new Map(), cleanupRuns = [], cleanupRecord = null, cleanupWorkflowState = "", cleanupError = "", epoch = 0, paused = false, busy = false, lastSync = 0, lastState = "", controllers = new Set();
     let cleanupEnabled = true, cleanupDay = "", refreshTimer = null, midnightTimer = null;
     const el = (tag, text, className) => { const node = document.createElement(tag); node.textContent = text; if (className) node.className = className; return node; };
     const failure = current => current?.status === "completed" && ["failure", "timed_out", "action_required", "startup_failure"].includes(current.conclusion);
@@ -105,7 +105,7 @@
     function purge(message, retainContext = false) {
       stopCleanupTimers();
       epoch++; controllers.forEach(controller => controller.abort()); controllers.clear();
-      jobs = []; entries = []; documents.clear(); cleanupRuns = []; cleanupRecord = null; cleanupWorkflowState = ""; cleanupError = ""; cleanupDay = ""; lastState = ""; lastSync = 0; busy = false;
+      jobs = []; entries = []; documents.clear(); diagnostics.clear(); cleanupRuns = []; cleanupRecord = null; cleanupWorkflowState = ""; cleanupError = ""; cleanupDay = ""; lastState = ""; lastSync = 0; busy = false;
       if (!retainContext) { context = null; run = null; }
       resetJobOptions();
       q("#logs-copy-fallback").value = ""; q("#logs-copy-fallback").hidden = true;
@@ -201,10 +201,16 @@
       selectedJobs().sort((a, b) => errorsOnly ? Number(b.conclusion === "failure") - Number(a.conclusion === "failure") : 0).forEach(job => {
         const lines = (job.steps || []).filter(step => !errorsOnly || ["failure", "timed_out"].includes(step.conclusion)).map(step => `${step.number}. ${step.name} · ${labels[step.conclusion || step.status] || step.status}`);
         const stored = documents.get(job.id);
+        const diagnostic = diagnostics.get(job.id);
         const raw = stored?.text || "";
-        const text = errorsOnly ? errorContext(raw) : raw.slice(-70000);
+        const matches = errorsOnly ? errorContext(raw) : "";
+        const tailFallback = errorsOnly && failure(job) && raw && !matches;
+        const text = errorsOnly ? matches || (tailFallback ? raw.slice(-12000) : "") : raw.slice(-70000);
         const note = stored?.incomplete ? "[日志较大，仅读取前 16 MB；这里显示所读部分的末尾，并非完整日志。]" : stored?.clipped || raw.length > 70000 ? "[为控制当前页内存与显示长度，仅显示日志末尾；完整输出请在 GitHub 查看。]" : "";
-        const body = [...lines, text ? `\n${note}\n${text}` : ""].filter(Boolean).join("\n");
+        const summary = diagnostic?.text ? `\n构建错误摘要：\n${diagnostic.text}` : "";
+        const missing = failure(job) && !raw && !diagnostic?.text ? `\n${diagnostic?.notice || "GitHub 报错正文暂未读取到；这不表示没有错误。可刷新日志，或打开此任务的原始记录。"}` : "";
+        const source = failure(job) ? `\n原始任务：https://github.com/${context.repoName}/actions/runs/${run.id}/job/${job.id}` : "";
+        const body = [...lines, summary, text ? `\n${note}${tailFallback ? "\n[未匹配常见错误关键字，以下保留失败任务末尾输出。]" : ""}\n${text}` : "", missing, source].filter(Boolean).join("\n");
         if (body) result.push([clean(`${job.name} · ${labels[job.conclusion || job.status] || job.status}`, context?.token), clean(body, context?.token)]);
       });
       return result;
@@ -259,8 +265,8 @@
         const transport = error?.name === "TypeError" || error?.name === "AbortError";
         const same = generation === epoch && context && context.base === current.base
           && context.branch === current.branch && context.token === current.token;
-        if (same && !asText && attempt === 0 && (transport || [502, 503, 504].includes(error?.status))) {
-          return await request(path, current, false, 1);
+        if (same && attempt === 0 && (transport || [502, 503, 504].includes(error?.status))) {
+          return await request(path, current, asText, 1);
         }
         if (transport) throw new Error(error?.name === "AbortError"
           ? "连接 GitHub 超时，请稍后刷新日志；这不代表后台清理失败。"
@@ -324,6 +330,11 @@
     async function update(nextRun, force = false) {
       if (!context || paused) return;
       if (run && run.id !== nextRun.id) return;
+      if (run && (run.run_attempt || 1) !== (nextRun.run_attempt || 1)) {
+        epoch++; controllers.forEach(controller => controller.abort()); controllers.clear();
+        jobs = []; documents.clear(); diagnostics.clear(); lastState = ""; lastSync = 0; busy = false;
+        resetJobOptions();
+      }
       run = { ...nextRun };
       if (run.status === "completed" && !failure(run)) {
         paused = true;
@@ -347,6 +358,24 @@
         jobSelect.value = selected === "cleanup" || jobs.some(job => String(job.id) === selected) ? selected : "all";
         render();
         let waiting = 0, unavailable = 0;
+        const failedJobs = jobs.filter(failure);
+        const diagnosticRead = failedJobs.length ? (async () => {
+          try {
+            const item = await request(`/contents/.github/iosforge-runs/${selectedRun.id}.json?ref=${encodeURIComponent(current.branch)}`, current);
+            if (generation !== epoch) return;
+            const manifest = JSON.parse(decodeContent(item.content)), saved = manifest?.diagnostics;
+            if (manifest?.run_id !== selectedRun.id || manifest.branch !== current.branch
+                || manifest.repository?.toLowerCase() !== current.repoName?.toLowerCase()
+                || saved?.version !== 1 || saved.attempt !== (selectedRun.run_attempt || 1)
+                || saved.head_sha !== selectedRun.head_sha || !Array.isArray(saved.jobs)) return;
+            saved.jobs.slice(0, 6).forEach(job => {
+              if (failedJobs.some(failed => failed.id === job.id)) diagnostics.set(job.id, {
+                text: clean(String(job.text || "").slice(0, 20000), current.token),
+                notice: clean(String(job.notice || "").slice(0, 1000), current.token),
+              });
+            });
+          } catch { /* Older, cleaned or not-yet-finished runs may have no saved summary. */ }
+        })() : Promise.resolve();
         // Native job logs may not exist until the job completes. Never manufacture output.
         await Promise.all([...jobs].sort((a, b) => Number(b.conclusion === "failure") - Number(a.conclusion === "failure")).slice(0, 6).map(async job => {
           if (!['completed', 'in_progress'].includes(job.status) || job.conclusion === "skipped") return;
@@ -361,10 +390,11 @@
             if (job.status !== "completed" && [404, 409].includes(error.status)) waiting++; else unavailable++;
           }
         }));
+        await diagnosticRead;
         if (generation !== epoch) return;
         lastSync = Date.now(); lastState = phase;
         notice.textContent = failure(selectedRun)
-          ? `编译失败，报错只在本页暂留，复制后可清空。${unavailable ? "部分原始日志尚未开放或被浏览器跨域限制，可稍后刷新或打开 GitHub 日志。" : ""}`
+          ? `编译失败，报错已保留在本页，可复制诊断。${diagnostics.size ? "已读取对应任务的构建错误摘要。" : ""}${unavailable ? "部分原始日志尚未开放或被浏览器跨域限制，可稍后刷新或打开 GitHub 日志。" : ""}`
           : `步骤已更新，正在等待后续输出。${waiting || !documents.size ? "运行中的原始日志可能尚未开放；这不是逐行日志直播。" : "已显示 GitHub 当前可读取的原文。"}${unavailable ? "部分日志暂时无法读取。" : ""}`;
         q("#logs-badge").textContent = failure(selectedRun) ? "报错暂留" : "正在更新";
       } catch (error) {
