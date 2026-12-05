@@ -1416,6 +1416,33 @@ async function removeRunNotifications(runIds, base, branch) {
   }
   return removed;
 }
+async function removeRunDiagnostics(runIds, base, branch) {
+  const token = state.token;
+  let removed = 0;
+  for (const id of runIds) {
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (state.closed || state.token !== token || repoBase() !== base || state.branch !== branch) throw new Error("会话发生变化，已停止清理错误摘要。");
+      const path = `${base}/contents/.github/iosforge-runs/${id}.json`;
+      let item;
+      try { item = await github(`${path}?ref=${encodeURIComponent(branch)}`); }
+      catch (error) { if (error.status === 404) break; throw error; }
+      const manifest = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(item.content.replace(/\s/g, "")), character => character.charCodeAt(0))));
+      if (manifest.run_id !== id || manifest.branch !== branch || manifest.repository?.toLowerCase() !== `${state.repo.owner}/${state.repo.name}`.toLowerCase()) throw new Error("错误摘要的仓库或任务归属不匹配。");
+      if (!Object.hasOwn(manifest, "diagnostics")) break;
+      if (state.closed || state.token !== token || repoBase() !== base || state.branch !== branch) throw new Error("会话发生变化，已停止清理错误摘要。");
+      // Preserve source/output ownership so later automatic cleanup still works.
+      delete manifest.diagnostics;
+      const bytes = new TextEncoder().encode(JSON.stringify(manifest, null, 2) + "\n");
+      const content = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(""));
+      try {
+        await github(path, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ branch, sha: item.sha, content, message: `Remove iOSForge diagnostic summary for run ${id} [skip ci]` }) });
+        removed++; break;
+      } catch (error) { if (![409, 422].includes(error.status) || attempt === 2) throw error; }
+    }
+  }
+  return removed;
+}
 $("#delete-selected-runs").addEventListener("click", async () => {
   if (state.busy || !historyMatchesInputs()) return;
   const targets = state.history.filter(run => selectedRuns.has(run.id) && selectableRun(run)).map(run => ({ ...run }));
@@ -1447,8 +1474,10 @@ $("#delete-selected-runs").addEventListener("click", async () => {
     }
     let notification = "";
     if (removedBuildIds.length) {
-      try { const count = await removeRunNotifications(removedBuildIds, base, branch); notification = `已同步清理 ${count} 条 GitHub 通知记录；空通知容器自动关闭。`; }
-      catch (error) { notification = `通知记录尚未全部清理：${error.message} 手动同步需要 Token 的 Issues 读写权限，后台会在下次检查时重试。`; }
+      try { const count = await removeRunDiagnostics(removedBuildIds, base, branch); notification += `已移除 ${count} 份构建错误摘要。`; }
+      catch (error) { notification += `错误摘要尚未全部移除：${error.message} 后台会随登记任务清理，Git 历史仍保留。`; }
+      try { const count = await removeRunNotifications(removedBuildIds, base, branch); notification += `已同步清理 ${count} 条 GitHub 通知记录；空通知容器自动关闭。`; }
+      catch (error) { notification += `通知记录尚未全部清理：${error.message} 手动同步需要 Token 的 Issues 读写权限，后台会在下次检查时重试。`; }
     }
     $("#history-message").textContent = `已永久删除 ${removed} 条 Actions 记录及对应日志。${notification}${skipped ? `另有 ${skipped} 条状态已变化，未删除。` : ""}sources/Download 产物和源码保留。请刷新记录查看最新列表。`;
   } catch (error) {

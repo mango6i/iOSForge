@@ -35,6 +35,7 @@ jobs:
       - run: node tests/xcode-detect.cjs
       - run: node tests/session-auth.cjs
       - run: node tests/private-build.cjs
+      - run: node tests/diagnostic-cleanup.cjs
       - run: node tests/repo-detect.cjs
       - run: node tests/capacity-upload.cjs
       - run: node tests/binary-batch.cjs

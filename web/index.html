@@ -183,7 +183,7 @@
               <div id="logs-output" class="logs-output" tabindex="0" aria-label="构建日志与自动清理记录"><p class="logs-empty">这里显示步骤变化、GitHub 已提供的编译输出和当天清理记录。</p></div>
               <div class="logs-footer"><span id="logs-count">尚无日志</span><label class="logs-follow"><input id="logs-follow" type="checkbox" checked />跟随最新</label></div>
 
-              <details class="logs-help inline-help" data-desktop-dialog><summary>日志状态与更新说明</summary><div class="help-content"><p id="logs-notice" class="field-hint" role="status" aria-live="polite">构建日志仅在当前页面暂留；选择“清理记录”可查看今天的后台检查和实际删除时间。</p><p class="logs-privacy">构建步骤约每 15 秒更新，临时日志不落盘；“清理记录”来自 GitHub，只显示当天检查与删除明细，隔天自动清除前一天的页面记录。</p></div></details>
+              <details class="logs-help inline-help" data-desktop-dialog><summary>日志状态与更新说明</summary><div class="help-content"><p id="logs-notice" class="field-hint" role="status" aria-live="polite">可查看 IPA、DEB、DYLIB 的步骤和报错；选择“清理记录”可查看今天的后台检查和实际删除时间。</p><p class="logs-privacy">页面临时日志不写入浏览器持久存储。新版失败任务另将精简报错保存在当前构建仓库，私有摘要只留在对应私有仓库，随该次任务自动清理；手动删除编译记录也会尝试移除摘要，Git 历史仍保留。“清理记录”只显示当天明细。</p></div></details>
               <p id="logs-action-message" class="field-hint" role="status" hidden></p>
               <textarea id="logs-copy-fallback" class="logs-copy-fallback" aria-label="无法自动复制时，请手动选择复制以下诊断内容" readonly hidden></textarea>
             </section>
