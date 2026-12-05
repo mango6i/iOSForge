@@ -1307,10 +1307,11 @@ function renderHistory() {
   state.history.forEach(run => {
     const row = element("div", "history-row");
     const checkbox = element("input", "history-run-check"); checkbox.type = "checkbox"; checkbox.dataset.selectRunId = String(run.id);
-    checkbox.setAttribute("aria-label", `选择任务 ${run.name || "GitHub Actions"} #${run.run_number}，${run.status === "completed" ? "已结束" : "进行中，不能删除"}`);
+    const taskNumber = run.run_number ? `#${run.run_number}` : `ID ${run.id}`;
+    checkbox.setAttribute("aria-label", `选择任务 ${run.name || "GitHub Actions"} ${taskNumber}，${run.status === "completed" ? "已结束" : "进行中，不能删除"}`);
     const info = element("div");
     const status = run.status === "completed" ? ({ success: "已完成", failure: "失败", cancelled: "已取消", skipped: "已跳过", timed_out: "超时" }[run.conclusion] || "已结束") : run.status === "in_progress" ? (isBuildRun(run) ? "编译中" : "执行中") : "排队中";
-    info.append(element("strong", "", `${run.name || "GitHub Actions"} #${run.run_number}`), element("span", "", `${run.display_title || "无标题"} · ${status} · ${new Date(run.created_at).toLocaleString("zh-CN")}`));
+    info.append(element("strong", "", `${run.name || "GitHub Actions"} ${taskNumber}`), element("span", "", `${run.display_title || "无标题"} · ${status} · ${new Date(run.created_at).toLocaleString("zh-CN")}`));
     const category = run.archived ? "原始任务已按规则清理；这里保留当天的构建结果与精简错误摘要，隔天不再显示"
       : isPushBuildRun(run) ? "推送触发的检查／构建，不是已登记的上传任务；没有源码时可能只检查环境，不生成成品"
       : isBuildRun(run) ? "编译任务记录"

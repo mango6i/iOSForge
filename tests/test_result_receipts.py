@@ -1,4 +1,6 @@
 import importlib.util
+import copy
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -10,7 +12,8 @@ spec.loader.exec_module(c)
 
 class ResultReceipts(unittest.TestCase):
     def fixture(self):
-        run = {"id": 8, "head_sha": "a" * 40, "run_attempt": 1, "conclusion": "failure", "status": "completed", "run_number": 3}
+        run = {"id": 8, "path": ".github/workflows/build.yml", "head_sha": "a" * 40,
+               "run_attempt": 1, "conclusion": "failure", "status": "completed", "run_number": 3}
         manifest = {"branch": "main", "run_id": 8, "request_id": "b" * 24, "build_type": "deb", "diagnostics": {"version": 1, "head_sha": "a" * 40, "attempt": 1, "jobs": [{"id": 12, "name": "Build plugin", "text": "ld: framework 'Preferences' not found\nclang: error: linker command failed", "conclusion": "failure"}]}}
         return run, manifest
 
@@ -51,3 +54,56 @@ class ResultReceipts(unittest.TestCase):
         tree = next(payload['tree'] for _, path, payload in calls if path == '/git/trees')
         self.assertTrue(any(item['path'] == '.github/iosforge-runs/8.json' and item['sha'] is None for item in tree))
         self.assertIn('build_results', next(item['content'] for item in tree if item['path'] == c.LOG_PATH))
+
+    def test_retry_preserves_receipt_after_actions_delete_and_failed_git_write(self):
+        run, manifest = self.fixture()
+        path = ".github/iosforge-runs/8.json"
+        manifests = {8: dict(manifest, _path=path)}
+        runs = [run]
+        journal = {"version": 1, "entries": []}
+        config = dict(c.DEFAULT_CONFIG, notify_via_github=False)
+        writes = []
+
+        class Api:
+            repository = "owner/Private"
+            fail_tree = True
+
+            def request(self, method, path, payload=None):
+                if method == "DELETE":
+                    self.assert_checkpoint()
+                    runs.clear()
+                elif method == "POST" and path == "/git/trees":
+                    if self.fail_tree:
+                        self.fail_tree = False
+                        raise RuntimeError("tree write interrupted")
+                    writes.extend(payload["tree"])
+                elif method == "GET":
+                    return {"object": {"sha": "head"}}
+                return {"sha": "new"}
+
+            @staticmethod
+            def assert_checkpoint():
+                assert manifests[8]["cleanup_pending"]["result"]["conclusion"] == "failure"
+
+        def checkpoint(_api, _branch, _path, value, _message):
+            manifests[8] = dict(value, _path=path)
+
+        api = Api()
+        with patch.object(c, "daily_cleanup_log", side_effect=lambda *_: (copy.deepcopy(journal), False)), \
+             patch.object(c, "load_json", return_value=(config, "")), \
+             patch.object(c, "list_manifests", side_effect=lambda *a, **kw: copy.deepcopy(manifests)), \
+             patch.object(c, "list_runs", side_effect=lambda *_: list(runs)), \
+             patch.object(c, "prune_cleanup_history", return_value=[]), \
+             patch.object(c, "prune_build_notifications", return_value=0), \
+             patch.object(c, "save_json", side_effect=checkpoint), \
+             patch.object(c, "record_cleanup_check"), patch.object(c, "stop_cleanup_if_idle"), \
+             patch.object(c, "branch_tree", return_value=("head", "tree", {path: {"type": "blob"}})):
+            with self.assertRaisesRegex(RuntimeError, "tree write interrupted"):
+                c.clean_registered(api, api.repository, "main", "99")
+            self.assertFalse(runs)
+            c.clean_registered(api, api.repository, "main", "99")
+
+        saved = json.loads(next(item["content"] for item in writes if item["path"] == c.LOG_PATH))
+        self.assertEqual(saved["entries"][0]["deleted_run_numbers"], {"8": 3})
+        self.assertIn("Preferences", saved["build_results"][0]["diagnostic_jobs"][0]["text"])
+        self.assertEqual(saved["build_results"][0]["request_id"], "b" * 24)

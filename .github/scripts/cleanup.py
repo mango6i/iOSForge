@@ -907,9 +907,17 @@ def cleanup_tree(
             cleanup_log["entries"][-1]["deleted_run_numbers"] = {str(key): value for key, value in deleted_run_numbers.items()}
         results = {item["id"]: item for item in cleanup_log.get("build_results", []) if isinstance(item, dict) and type(item.get("id")) is int}
         for manifest in candidates:
-            run = (completed_runs or {}).get(manifest["run_id"])
-            if run and run.get("status") == "completed":
-                results[run["id"]] = build_result_receipt(api.repository, run, manifest)
+            run_id = manifest["run_id"]
+            pending = manifest.get("cleanup_pending")
+            receipt = pending.get("result") if isinstance(pending, dict) else None
+            if (isinstance(receipt, dict) and receipt.get("id") == run_id
+                    and receipt.get("repository") == api.repository and receipt.get("head_branch") == branch):
+                results[run_id] = receipt
+            else:
+                # An older checkpoint may have been written before it stored receipts.
+                run = (completed_runs or {}).get(run_id)
+                if run and run.get("status") == "completed":
+                    results[run_id] = build_result_receipt(api.repository, run, manifest)
         cleanup_log["build_results"] = sorted(results.values(), key=lambda item: item.get("completed_at") or "")[-20:]
         # The deletion details and manifest removal commit together. If the ref
         # update fails, the pending manifests remain available for the next run.
@@ -967,12 +975,12 @@ def clean_registered(api: GitHubApi, repository: str, branch: str, current_run_i
     expired_ids = expired_run_ids(runs, config, int(current_run_id), now) & set(manifests)
     # Remove orphaned manifests after the success retention window. This also
     # recovers from a run record that was manually deleted before its files.
-    known_ids = {run.get("id") for run in runs if isinstance(run.get("id"), int)}
+    runs_by_id = {run["id"]: run for run in runs if type(run.get("id")) is int}
     orphan_cutoff = now - timedelta(minutes=max(config["success_retention_minutes"], 60))
     for run_id, manifest in manifests.items():
         if isinstance(manifest.get("cleanup_pending"), dict):
             expired_ids.add(run_id)
-        elif run_id not in known_ids and (created := parse_time(manifest.get("created_at"))) and created <= orphan_cutoff:
+        elif run_id not in runs_by_id and (created := parse_time(manifest.get("created_at"))) and created <= orphan_cutoff:
             expired_ids.add(run_id)
     ready_ids: set[int] = set()
     deleted_run_ids: list[int] = []
@@ -980,19 +988,28 @@ def clean_registered(api: GitHubApi, repository: str, branch: str, current_run_i
     for run_id in sorted(expired_ids):
         try:
             manifest = manifests[run_id]
-            if not isinstance(manifest.get("cleanup_pending"), dict):
-                manifest["cleanup_pending"] = {"actions_record": run_id in known_ids}
+            run = runs_by_id.get(run_id)
+            if run and run.get("status") != "completed":
+                continue
+            stored = manifest.get("cleanup_pending")
+            pending = dict(stored) if isinstance(stored, dict) else {"actions_record": run is not None}
+            if run:
+                pending["result"] = build_result_receipt(repository, run, manifest)
+            if pending != stored:
+                # Keep the result before deleting Actions. A later tree write
+                # may fail and the next cleanup may only have this checkpoint.
+                manifest["cleanup_pending"] = pending
                 save_json(api, branch, manifest["_path"],
                           {key: value for key, value in manifest.items() if not key.startswith("_")},
                           f"Checkpoint cleanup for iOSForge run {run_id} [skip ci]")
-            if run_id in known_ids:
+            if run:
                 try:
                     api.request("DELETE", f"/actions/runs/{run_id}")
                 except ApiError as error:
                     if error.status != 404:
                         raise
             ready_ids.add(run_id)
-            if manifest["cleanup_pending"].get("actions_record"):
+            if pending.get("actions_record"):
                 deleted_run_ids.append(run_id)
         except Exception as error:
             errors.append(f"Run {run_id}: {error}")
@@ -1002,7 +1019,9 @@ def clean_registered(api: GitHubApi, repository: str, branch: str, current_run_i
                                          cleanup_log=cleanup_log,
                                          cleanup_run_id=int(current_run_id),
                                          deleted_run_ids=deleted_run_ids,
-                                         deleted_run_numbers={run["id"]: run["run_number"] for run in runs if run.get("id") in deleted_run_ids and type(run.get("run_number")) is int},
+                                         deleted_run_numbers={run_id: receipt["run_number"] for run_id in deleted_run_ids
+                                                              if isinstance((receipt := manifests[run_id]["cleanup_pending"].get("result")), dict)
+                                                              and type(receipt.get("run_number")) is int},
                                          completed_runs={run["id"]: run for run in runs if run.get("id") in ready_ids}) if ready_ids else (0, [])
     stopped = stop_cleanup_if_idle(api, branch)
     remaining = len(list_manifests(api, branch))
