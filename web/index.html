@@ -11,8 +11,8 @@
   <script src="./vendor/fflate-0.8.2.js" defer></script>
   <script src="./host-context.js?v=token-target-fast-1" defer></script>
   <script src="./source-upload.js?v=upload-1gb-100k-1" defer></script>
-  <script src="./build-logs.js?v=token-target-fast-1" defer></script>
-  <script src="./app.js?v=token-target-fast-1" defer></script>
+  <script src="./build-logs.js?v=build-results-2" defer></script>
+  <script src="./app.js?v=build-results-2" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#workspace">跳到编译工作台</a>
@@ -183,7 +183,7 @@
               <div id="logs-output" class="logs-output" tabindex="0" aria-label="构建日志与自动清理记录"><p class="logs-empty">这里显示步骤变化、GitHub 已提供的编译输出和当天清理记录。</p></div>
               <div class="logs-footer"><span id="logs-count">尚无日志</span><label class="logs-follow"><input id="logs-follow" type="checkbox" checked />跟随最新</label></div>
 
-              <details class="logs-help inline-help" data-desktop-dialog><summary>日志状态与更新说明</summary><div class="help-content"><p id="logs-notice" class="field-hint" role="status" aria-live="polite">可查看 IPA、DEB、DYLIB 的步骤和报错；选择“清理记录”可查看今天的后台检查和实际删除时间。</p><p class="logs-privacy">页面临时日志不写入浏览器持久存储。新版失败任务另将精简报错保存在当前构建仓库，私有摘要只留在对应私有仓库，随该次任务自动清理；手动删除编译记录也会尝试移除摘要，Git 历史仍保留。“清理记录”只显示当天明细。</p></div></details>
+              <details class="logs-help inline-help" data-desktop-dialog><summary>日志状态与更新说明</summary><div class="help-content"><p id="logs-notice" class="field-hint" role="status" aria-live="polite">可查看 IPA、DEB、DYLIB 的步骤和报错；选择“清理记录”可查看今天的后台检查和实际删除时间。</p><p class="logs-privacy">页面临时日志不写入浏览器持久存储。失败原始任务可立即清理，当日日志另保留最多 20 次结果与精简报错，可从“任务记录 → 查看结果”读取；第二天重新读取时不再显示。私有摘要只留在对应私有仓库，普通 Git 删除仍保留历史副本。</p></div></details>
               <p id="logs-action-message" class="field-hint" role="status" hidden></p>
               <textarea id="logs-copy-fallback" class="logs-copy-fallback" aria-label="无法自动复制时，请手动选择复制以下诊断内容" readonly hidden></textarea>
             </section>

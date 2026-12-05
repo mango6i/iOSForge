@@ -673,22 +673,61 @@ function downloadArtifact(id) {
 }
 
 function runsQuery() {
-  return `${repoBase()}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(state.branch)}&event=workflow_dispatch&per_page=20`;
+  return `${repoBase()}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(state.branch)}&event=workflow_dispatch&per_page=100`;
+}
+
+async function savedBuildResults() {
+  const base = repoBase(), branch = state.branch, token = state.token;
+  let item;
+  try { item = await github(`${base}/contents/.github/iosforge-cleanup-log.json?ref=${encodeURIComponent(branch)}`); }
+  catch (error) { if (error.status === 404) return []; throw error; }
+  if (state.closed || repoBase() !== base || state.branch !== branch || state.token !== token) return [];
+  const journal = JSON.parse(decodeGitHubText(item.content));
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+  if (journal.version !== 1 || journal.date !== today || !Array.isArray(journal.build_results)) return [];
+  const repository = `${state.repo.owner}/${state.repo.name}`.toLowerCase();
+  return journal.build_results.slice(-20).filter(run => Number.isSafeInteger(run.id) && run.id > 0
+    && run.repository?.toLowerCase() === repository && run.head_branch === branch
+    && run.path === ".github/workflows/build.yml" && run.event === "workflow_dispatch"
+    && run.status === "completed" && run.archived === true);
 }
 
 async function waitForRun() {
+  let missing = 0;
   for (let attempt = 0; attempt < 480; attempt += 1) {
     if (state.closed) return;
     let run;
     if (state.runId) {
-      run = await github(`${repoBase()}/actions/runs/${state.runId}`);
+      try { run = await github(`${repoBase()}/actions/runs/${state.runId}`); }
+      catch (error) { if (error.status !== 404) throw error; }
     } else {
       const data = await github(runsQuery());
-      run = (data.workflow_runs || []).find((item) => !state.knownRuns.has(item.id) && item.display_title?.endsWith(` · ${state.requestId}`) && new Date(item.created_at).getTime() >= state.startedAt - 5000);
+      // The cryptographic request ID identifies this dispatch. Client clocks may
+      // differ from GitHub by seconds/minutes, so wall-clock cutoffs lose runs.
+      run = (data.workflow_runs || []).find((item) => Number.isSafeInteger(item.id) && item.id > 0
+        && (!item.head_branch || item.head_branch === state.branch)
+        && item.display_title?.trim().endsWith(` · ${state.requestId}`));
+    }
+    if (state.closed) return;
+    if (!run) {
+      const results = await savedBuildResults().catch(() => []);
+      run = results.find(item => state.runId ? item.id === state.runId : item.request_id === state.requestId);
     }
     if (state.closed) return;
     if (run) {
+      missing = 0;
       state.runId = run.id;
+      if (run.archived) {
+        buildLogs?.showSavedResult(run);
+        const succeeded = run.conclusion === "success", stopped = ["cancelled", "skipped", "neutral"].includes(run.conclusion);
+        const result = succeeded ? "成功" : stopped ? "已停止" : run.conclusion === "timed_out" ? "超时" : "失败";
+        runMeta.hidden = true;
+        actionsLink.href = `https://github.com/${state.repo.owner}/${state.repo.name}/actions/workflows/build.yml`;
+        setStatus(succeeded ? "success" : stopped ? "idle" : "error", `${result} · 已清理`,
+          `这次构建${result}，原始任务已按规则清理`,
+          "当天结果与错误摘要已显示在运行日志中；原始任务链接清理后会失效，私有仓库的原始页面还需要登录。", succeeded ? "success" : stopped ? "stopped" : "error");
+        return;
+      }
       renderRun(run);
       buildLogs?.update(run);
       if (run.status === "completed") {
@@ -704,7 +743,7 @@ async function waitForRun() {
         } else if (["cancelled", "skipped", "neutral"].includes(run.conclusion)) {
           setStatus("idle", "已停止", "本次构建已停止", "任务已被取消或跳过，详细原因可在 GitHub 日志中查看。", "stopped");
         } else {
-          setStatus("error", "未完成", "这次构建没有完成", "请查看下方运行日志，可复制报错和上下文交给 AI 排查；原文尚未开放时可稍后刷新。", "error");
+          setStatus("error", run.conclusion === "timed_out" ? "构建超时" : "构建失败", "这次构建失败", "请查看下方运行日志，可复制报错和上下文交给 AI 排查；原文尚未开放时可稍后刷新。", "error");
         }
         return;
       }
@@ -713,6 +752,9 @@ async function waitForRun() {
       } else {
         setStatus("running", "排队中", "等待构建环境", "任务已经提交，GitHub 正在安排运行。", "queued");
       }
+    } else if (++missing >= 24) {
+      setStatus("idle", "状态待核对", "尚未关联到本次构建任务", "GitHub 暂未返回匹配任务。请刷新任务记录查看实际结果；不要重复提交。此状态不代表构建成功或失败。", "stopped");
+      return;
     }
     await new Promise((resolve) => setTimeout(resolve, 7500));
   }
@@ -1226,7 +1268,7 @@ function historyMatchesInputs() {
   const repo = parseRepo(repoInput.value);
   return !!repo && !!state.repo && repoBase(repo) === repoBase() && (branchInput.value.trim() || "main") === state.branch && !!state.token && tokenInput.value.trim() === state.token;
 }
-function selectableRun(run) { return Number.isSafeInteger(run.id) && run.id > 0 && run.status === "completed"; }
+function selectableRun(run) { return !run.archived && Number.isSafeInteger(run.id) && run.id > 0 && run.status === "completed"; }
 function isBuildRun(run) { return run.path === ".github/workflows/build.yml"; }
 function isPushBuildRun(run) { return isBuildRun(run) && /^iOSForge · auto ·/.test(run.display_title || run.name || ""); }
 function historySummary() {
@@ -1269,7 +1311,8 @@ function renderHistory() {
     const info = element("div");
     const status = run.status === "completed" ? ({ success: "已完成", failure: "失败", cancelled: "已取消", skipped: "已跳过", timed_out: "超时" }[run.conclusion] || "已结束") : run.status === "in_progress" ? (isBuildRun(run) ? "编译中" : "执行中") : "排队中";
     info.append(element("strong", "", `${run.name || "GitHub Actions"} #${run.run_number}`), element("span", "", `${run.display_title || "无标题"} · ${status} · ${new Date(run.created_at).toLocaleString("zh-CN")}`));
-    const category = isPushBuildRun(run) ? "推送触发的检查／构建，不是已登记的上传任务；没有源码时可能只检查环境，不生成成品"
+    const category = run.archived ? "原始任务已按规则清理；这里保留当天的构建结果与精简错误摘要，隔天不再显示"
+      : isPushBuildRun(run) ? "推送触发的检查／构建，不是已登记的上传任务；没有源码时可能只检查环境，不生成成品"
       : isBuildRun(run) ? "编译任务记录"
       : run.path === ".github/workflows/cleanup.yml" ? "清理器自身的检查记录，不是上传任务。最后一条保留到下次新构建触发回收；空闲时不会为删除自身继续运行。"
       : run.path === ".github/workflows/pages.yml" ? "网页发布记录：不属于编译任务自动清理范围"
@@ -1277,7 +1320,7 @@ function renderHistory() {
     info.append(element("span", "history-category", category));
     let action;
     if (isBuildRun(run)) {
-      action = element("button", "download-button", "查看产物"); action.type = "button"; action.dataset.runId = String(run.id); action.disabled = state.busy;
+      action = element("button", "download-button", run.archived ? "查看结果" : "查看产物"); action.type = "button"; action.dataset.runId = String(run.id); action.disabled = state.busy;
     } else {
       action = element("a", "download-button", "打开记录"); action.href = runUrl(run.id); action.target = "_blank"; action.rel = "noreferrer";
     }
@@ -1292,6 +1335,11 @@ async function loadHistoryPage(page) {
   const records = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
   const unique = new Map(state.history.map(run => [run.id, run]));
   records.filter(run => Number.isSafeInteger(run.id) && run.id > 0 && (!run.head_branch || run.head_branch === state.branch)).forEach(run => unique.set(run.id, run));
+  if (page === 1) {
+    const saved = await savedBuildResults().catch(() => []);
+    if (state.closed) return;
+    saved.forEach(run => { if (!unique.has(run.id)) unique.set(run.id, run); });
+  }
   state.history = [...unique.values()]; historyPage = page; historyHasMore = records.length === historyPageSize;
   renderHistory();
   $("#history-message").textContent = state.history.length ? `${state.repo.owner}/${state.repo.name} · ${state.branch} · ${historySummary()}${historyHasMore ? "，可继续加载更早记录" : ""}` : "这个分支暂无 Actions 记录。源码和配置仍然保留，可按需开始构建。";

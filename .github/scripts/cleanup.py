@@ -8,9 +8,10 @@ import base64
 import json
 import os
 import re
+import sys
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -519,8 +520,10 @@ def notification_issue(api: GitHubApi, title: str, first_body: str, owner: str =
         number = match.get("number")
         if not isinstance(number, int):
             raise RuntimeError("The iOSForge notification issue is invalid.")
-        if match.get("state") != "open":
-            api.request("PATCH", f"/issues/{number}", {"state": "open", "title": title, **({"assignees": [owner]} if owner else {})})
+        if match.get("title") != title:
+            # Comments on a closed thread still carry the actual build result.
+            # Do not send a misleading Reopened/Closed pair for every build.
+            api.request("PATCH", f"/issues/{number}", {"title": title})
         return number, False
     created = api.request(
         "POST",
@@ -624,6 +627,40 @@ def notify_builds(
     return sent
 
 
+def diagnostic_jobs(manifest: dict, run: dict) -> list[dict]:
+    value = manifest.get("diagnostics")
+    if (not isinstance(value, dict) or value.get("version") != 1
+            or value.get("attempt") != run.get("run_attempt", 1)
+            or value.get("head_sha") != run.get("head_sha")):
+        return []
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from iosforge.diagnostics import clean
+    jobs = []
+    for job in value.get("jobs", [])[:3]:
+        if not isinstance(job, dict) or type(job.get("id")) is not int:
+            continue
+        text = clean(str(job.get("text", "")))
+        if len(text) > 6000:
+            text = text[:4000] + "\n[…摘要已截断…]\n" + text[-2000:]
+        jobs.append({"id": job["id"], "name": clean(str(job.get("name", "")))[:200],
+                     "status": "completed", "conclusion": job.get("conclusion", "failure"),
+                     "steps": job.get("steps", [])[:20], "text": text,
+                     "notice": clean(str(job.get("notice", "")))[:500]})
+    return jobs
+
+
+def build_result_receipt(repository: str, run: dict, manifest: dict) -> dict:
+    return {"repository": repository, "id": run["id"], "run_number": run.get("run_number"),
+            "name": run.get("name", "GitHub Actions"), "display_title": run.get("display_title", ""),
+            "path": ".github/workflows/build.yml", "event": "workflow_dispatch",
+            "head_branch": manifest["branch"], "head_sha": run.get("head_sha"),
+            "status": "completed", "conclusion": run.get("conclusion", "unknown"),
+            "run_attempt": run.get("run_attempt", 1), "request_id": manifest.get("request_id", ""),
+            "build_type": manifest.get("build_type", "auto"),
+            "created_at": run.get("created_at"), "completed_at": run.get("completed_at") or run.get("updated_at"),
+            "archived": True, "diagnostic_jobs": diagnostic_jobs(manifest, run)}
+
+
 def build_notification_body(owner: str, config: dict, run: dict, manifest: dict) -> str:
     run_id = run["id"]
     conclusion = str(run.get("conclusion") or "unknown")
@@ -642,6 +679,15 @@ def build_notification_body(owner: str, config: dict, run: dict, manifest: dict)
         heading = f"❌ {build_notification_title(run, manifest)}"
         result = f"状态：`{conclusion}`"
         cleanup_copy = "失败／取消任务会在本次通知后立即自动清理。" if config["delete_failed_runs"] else "失败任务自动清理当前已关闭。"
+    details = []
+    if conclusion != "success":
+        for job in diagnostic_jobs(manifest, run):
+            text = job["text"] or job["notice"]
+            if text:
+                fence = "`" * max(3, max((len(value) + 1 for value in re.findall(r"`+", text)), default=3))
+                details.extend(["", f"#### 实际报错 · {job['name']}", fence + "text", text, fence])
+        if not details:
+            details = ["", "本次暂未取得报错正文，请在清理前查看工作台或任务原始日志。"]
     return "\n".join(
         [
             f"<!-- iosforge-run:{run_id} -->",
@@ -655,7 +701,7 @@ def build_notification_body(owner: str, config: dict, run: dict, manifest: dict)
             f"- 完成时间（北京时间）：`{cleanup_local_time(completed).strftime('%Y-%m-%d %H:%M:%S') if (completed := parse_time(run.get('completed_at') or run.get('updated_at'))) else '时间未提供'}`",
             "",
             cleanup_copy,
-        ]
+        ] + details
     )
 
 
@@ -809,6 +855,7 @@ def cleanup_tree(
     cleanup_run_id: int = 0,
     deleted_run_ids: list[int] | None = None,
     deleted_run_numbers: dict[int, int] | None = None,
+    completed_runs: dict[int, dict] | None = None,
 ) -> tuple[int, list[str]]:
     head, tree_sha, current = branch_tree(api, branch)
     # Protect ownership recorded by newly started builds using the same immutable
@@ -858,6 +905,12 @@ def cleanup_tree(
                            deleted_run_ids or [], data_deletions, removed_data)
         if deleted_run_numbers:
             cleanup_log["entries"][-1]["deleted_run_numbers"] = {str(key): value for key, value in deleted_run_numbers.items()}
+        results = {item["id"]: item for item in cleanup_log.get("build_results", []) if isinstance(item, dict) and type(item.get("id")) is int}
+        for manifest in candidates:
+            run = (completed_runs or {}).get(manifest["run_id"])
+            if run and run.get("status") == "completed":
+                results[run["id"]] = build_result_receipt(api.repository, run, manifest)
+        cleanup_log["build_results"] = sorted(results.values(), key=lambda item: item.get("completed_at") or "")[-20:]
         # The deletion details and manifest removal commit together. If the ref
         # update fails, the pending manifests remain available for the next run.
         deletions[LOG_PATH] = {"path": LOG_PATH, "mode": "100644", "type": "blob",
@@ -949,7 +1002,8 @@ def clean_registered(api: GitHubApi, repository: str, branch: str, current_run_i
                                          cleanup_log=cleanup_log,
                                          cleanup_run_id=int(current_run_id),
                                          deleted_run_ids=deleted_run_ids,
-                                         deleted_run_numbers={run["id"]: run["run_number"] for run in runs if run.get("id") in deleted_run_ids and type(run.get("run_number")) is int}) if ready_ids else (0, [])
+                                         deleted_run_numbers={run["id"]: run["run_number"] for run in runs if run.get("id") in deleted_run_ids and type(run.get("run_number")) is int},
+                                         completed_runs={run["id"]: run for run in runs if run.get("id") in ready_ids}) if ready_ids else (0, [])
     stopped = stop_cleanup_if_idle(api, branch)
     remaining = len(list_manifests(api, branch))
     if errors:

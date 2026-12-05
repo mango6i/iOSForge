@@ -74,11 +74,11 @@ class NotificationCleanupTests(unittest.TestCase):
         self.assertEqual(payload['title'], 'MyApp 创建成功')
         self.assertIn('@owner', payload['body'])
 
-    def test_closed_container_reopens_with_new_title_before_result_comment(self):
+    def test_closed_container_keeps_closed_without_reopened_mail(self):
         api = Api(state='closed')
         self.assertEqual(c.notification_issue(api, 'NewApp 创建成功', '@owner', 'owner'), (1, False))
         self.assertEqual(api.issue['title'], 'NewApp 创建成功')
-        self.assertEqual(api.issue['assignees'], ['owner'])
+        self.assertEqual(api.issue['state'], 'closed')
 
 
 if __name__ == '__main__':

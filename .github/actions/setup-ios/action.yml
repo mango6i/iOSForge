@@ -75,6 +75,7 @@ runs:
         theos_dir="$RUNNER_TEMP/iosforge-theos"
         test -f "$theos_dir/makefiles/common.mk"
         test -d "$theos_dir/sdks/iPhoneOS16.5.sdk"
+        test -f "$theos_dir/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks/Preferences.framework/Preferences.tbd"
         test "$(git -C "$theos_dir" rev-parse HEAD)" = 5280bd038207e14f8bd76f5417aa2fe641c03228
         test "$(git -C "$theos_dir/sdks" rev-parse HEAD)" = 0222fd5413cf4b9af096f37b4621afa2688572f7
         echo "THEOS=$theos_dir" >> "$GITHUB_ENV"

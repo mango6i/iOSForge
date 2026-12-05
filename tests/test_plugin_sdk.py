@@ -1,0 +1,47 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+from iosforge.plugin import patched_sdk, _build_package
+from iosforge.process import BuildError
+
+
+class PatchedSDKTests(unittest.TestCase):
+    def test_only_patched_sdk_is_selected_not_newer_stock_sdk(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for version in ["15.6", "16.5", "18.5"]:
+                path = root / f"sdks/iPhoneOS{version}.sdk/System/Library/PrivateFrameworks/Preferences.framework"
+                path.mkdir(parents=True)
+                if version != "18.5":
+                    (path / "Preferences.tbd").touch()
+            version, path = patched_sdk(root)
+            self.assertEqual(version, "16.5")
+            self.assertEqual(path.name, "iPhoneOS16.5.sdk")
+
+    def test_missing_private_framework_is_actionable(self):
+        with TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(BuildError, "Preferences.framework"):
+                patched_sdk(Path(folder))
+
+    def test_same_sdk_is_forced_for_compiling_linking_and_subprojects(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'Makefile').touch()
+            sdk = root / 'sdks/iPhoneOS16.5.sdk'
+            stub = sdk / 'System/Library/PrivateFrameworks/Preferences.framework/Preferences.tbd'
+            stub.parent.mkdir(parents=True)
+            stub.touch()
+            manifest = SimpleNamespace(theos_project_dir=root, theos_root=root, minimum_ios='15.0', theos_archs=('arm64','arm64e'), package_scheme='rootless')
+            commands = []
+            def build(command, **kwargs):
+                commands.append(command)
+                (root / 'packages').mkdir()
+                (root / 'packages/Actual.deb').write_bytes(b'package')
+            with patch('iosforge.plugin.run', side_effect=build), patch('iosforge.plugin.shutil.which', return_value='gmake'):
+                _build_package(manifest)
+            self.assertIn('TARGET=iphone:clang:16.5:15.0', commands[0])
+            self.assertIn(f'SYSROOT={sdk}', commands[0])
+            self.assertIn(f'ISYSROOT={sdk}', commands[0])
+            self.assertNotIn('TARGET=iphone:clang:latest:15.0', commands[0])

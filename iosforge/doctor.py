@@ -25,10 +25,13 @@ def verify() -> None:
     with TemporaryDirectory(prefix="iosforge-environment-", dir=os.environ.get("RUNNER_TEMP")) as folder:
         root = Path(folder)
         write(root, "iosforge.toml", '[project]\nname="EnvironmentProbe"\nkind="hybrid"\nminimum_ios="15.0"\n')
-        write(root, "plugin/Makefile", 'include $(THEOS)/makefiles/common.mk\nTWEAK_NAME = ForgeProbe\nForgeProbe_FILES = Tweak.xm\nForgeProbe_CFLAGS = -fobjc-arc\ninclude $(THEOS_MAKE_PATH)/tweak.mk\n')
+        write(root, "plugin/Makefile", 'include $(THEOS)/makefiles/common.mk\nTWEAK_NAME = ForgeProbe\nForgeProbe_FILES = Tweak.xm\nForgeProbe_CFLAGS = -fobjc-arc\ninclude $(THEOS_MAKE_PATH)/tweak.mk\nSUBPROJECTS += preferences\ninclude $(THEOS_MAKE_PATH)/aggregate.mk\n')
         write(root, "plugin/Tweak.xm", '#import <Foundation/Foundation.h>\n%ctor { @autoreleasepool { NSLog(@"iOSForge environment probe"); } }\n')
         write(root, "plugin/control", 'Package: com.iosforge.environment-probe\nName: Environment Probe\nVersion: 1.0.0\nArchitecture: iphoneos-arm\nDescription: Temporary compiler environment probe, never installed\nMaintainer: iOSForge\nAuthor: iOSForge\nSection: Tweaks\nDepends: mobilesubstrate\n')
         write(root, "plugin/ForgeProbe.plist", '<?xml version="1.0"?><plist version="1.0"><dict><key>Filter</key><dict><key>Bundles</key><array><string>com.iosforge.environment-probe</string></array></dict></dict></plist>')
+        write(root, "plugin/preferences/Makefile", 'include $(THEOS)/makefiles/common.mk\nBUNDLE_NAME = ForgePrefsProbe\nForgePrefsProbe_FILES = Prefs.m\nForgePrefsProbe_CFLAGS = -fobjc-arc\nForgePrefsProbe_FRAMEWORKS = UIKit\nForgePrefsProbe_PRIVATE_FRAMEWORKS = Preferences\nForgePrefsProbe_INSTALL_PATH = /Library/PreferenceBundles\ninclude $(THEOS_MAKE_PATH)/bundle.mk\n')
+        write(root, "plugin/preferences/Prefs.m", '#import <Preferences/PSListController.h>\n@interface ForgePrefsProbe : PSListController\n@end\n@implementation ForgePrefsProbe\n@end\n')
+        write(root, "plugin/preferences/Resources/Info.plist", '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.iosforge.prefs-probe</string><key>CFBundleExecutable</key><string>ForgePrefsProbe</string></dict></plist>')
         write(root, "app/Sources/ProbeApp.swift", 'import SwiftUI\nimport ProbeSupport\n@main struct ProbeApp: App { var body: some Scene { WindowGroup { Text(ProbeSupport.message) } } }\n')
         write(root, "app/ProbeSupport/Package.swift", '// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: "ProbeSupport", platforms: [.iOS(.v15)], products: [.library(name: "ProbeSupport", targets: ["ProbeSupport"])], targets: [.target(name: "ProbeSupport")])\n')
         write(root, "app/ProbeSupport/Sources/ProbeSupport/ProbeSupport.swift", 'public enum ProbeSupport { public static let message = "Environment ready" }\n')
@@ -56,7 +59,7 @@ def verify() -> None:
             raise BuildError("Unsigned Xcode/CocoaPods/Swift Package probe failed")
         package = next((root / "outputs/plugin").glob("*.deb"))
         deb_list = subprocess.check_output([command_path("dpkg-deb"), "--contents", str(package)], text=True)
-        if "var/jb/" not in deb_list or "ForgeProbe.dylib" not in deb_list:
+        if "var/jb/" not in deb_list or "ForgeProbe.dylib" not in deb_list or "ForgePrefsProbe.bundle/ForgePrefsProbe" not in deb_list:
             raise BuildError("Rootless package paths are incorrect")
         dylib = root / "outputs/plugin/ForgeProbe.dylib"
         run([command_path("xcrun"), "lipo", dylib, "-verify_arch", "arm64", "arm64e"])
@@ -77,6 +80,7 @@ def verify() -> None:
             "- Swift Package 本地依赖解析与链接：通过",
             "- Theos / Logos：通过（arm64 + arm64e）",
             "- rootless .deb 打包及 .dylib 提取：通过",
+            "- Preferences 私有框架与设置面板链接、打包：通过",
             "", "所有探针源码与产物只存在于临时 Runner 中，结束后删除；不代表用户未来项目已编译或通过真机安装验证。",
         ])
         print(report)
