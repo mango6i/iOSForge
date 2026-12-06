@@ -1,5 +1,6 @@
 import importlib.util
 import copy
+import base64
 import json
 from pathlib import Path
 import unittest
@@ -11,6 +12,22 @@ spec.loader.exec_module(c)
 
 
 class ResultReceipts(unittest.TestCase):
+    def test_routine_journal_write_keeps_concurrent_manual_removal(self):
+        writes = []
+        snapshot = {"date": "2026-12-06", "build_results": [{"id": 8}, {"id": 9}], "checks": [{"cleanup_run_id": 30}]}
+
+        class Api:
+            def request(self, method, path, payload):
+                assert method == "PUT"
+                writes.append(json.loads(base64.b64decode(payload["content"])))
+                if len(writes) == 1:
+                    raise c.ApiError(409, "journal changed")
+
+        with patch.object(c, "load_json", side_effect=[(snapshot, "old"), (dict(snapshot, build_results=[{"id": 9}]), "latest")]), patch.object(c.time, "sleep"):
+            c.save_cleanup_log(Api(), "main", snapshot)
+        self.assertEqual(writes[-1]["build_results"], [{"id": 9}])
+        self.assertEqual(writes[-1]["checks"], snapshot["checks"])
+
     def fixture(self):
         run = {"id": 8, "path": ".github/workflows/build.yml", "head_sha": "a" * 40,
                "run_attempt": 1, "conclusion": "failure", "status": "completed", "run_number": 3}

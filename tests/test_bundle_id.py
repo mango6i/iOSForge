@@ -117,11 +117,11 @@ class CleanupRetentionTests(unittest.TestCase):
         self.assertEqual(c.next_retention_delay([{**run, "status": "in_progress"}], {"success_retention_minutes": 1}, {1: {}}, now), None)
         self.assertIsNone(c.next_retention_delay([run], {"success_retention_minutes": 1}, {}, now))
 
-    def test_wait_then_fresh_recheck_without_waiting_for_cron(self):
+    def test_five_minute_rule_rechecks_without_waiting_for_cron(self):
         c = self.cleanup
-        with patch.dict("os.environ", {"IOSFORGE_WAIT_FOR_RETENTION": "true"}), patch.object(c, "clean_registered") as clean, patch.object(c, "load_json", return_value=({"enabled": True}, "")), patch.object(c, "list_manifests", side_effect=[{1: {}}, {}]), patch.object(c, "list_runs", return_value=[]), patch.object(c, "next_retention_delay", return_value=41), patch.object(c.time, "sleep") as sleep:
+        with patch.dict("os.environ", {"IOSFORGE_WAIT_FOR_RETENTION": "true"}), patch.object(c, "clean_registered") as clean, patch.object(c, "load_json", return_value=({"enabled": True, "success_retention_minutes": 5}, "")), patch.object(c, "list_manifests", side_effect=[{1: {}}, {}]), patch.object(c, "list_runs", return_value=[]), patch.object(c, "next_retention_delay", return_value=301), patch.object(c.time, "sleep") as sleep:
             c.clean(object(), "owner/repo", "main", "99")
-            sleep.assert_called_once_with(41)
+            sleep.assert_called_once_with(301)
             self.assertEqual(clean.call_count, 2)
 
     def test_long_retention_does_not_hold_runner(self):

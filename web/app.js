@@ -1268,7 +1268,7 @@ function historyMatchesInputs() {
   const repo = parseRepo(repoInput.value);
   return !!repo && !!state.repo && repoBase(repo) === repoBase() && (branchInput.value.trim() || "main") === state.branch && !!state.token && tokenInput.value.trim() === state.token;
 }
-function selectableRun(run) { return !run.archived && Number.isSafeInteger(run.id) && run.id > 0 && run.status === "completed"; }
+function selectableRun(run) { return Number.isSafeInteger(run.id) && run.id > 0 && run.status === "completed"; }
 function isBuildRun(run) { return run.path === ".github/workflows/build.yml"; }
 function isPushBuildRun(run) { return isBuildRun(run) && /^iOSForge · auto ·/.test(run.display_title || run.name || ""); }
 function historySummary() {
@@ -1312,7 +1312,7 @@ function renderHistory() {
     const info = element("div");
     const status = run.status === "completed" ? ({ success: "已完成", failure: "失败", cancelled: "已取消", skipped: "已跳过", timed_out: "超时" }[run.conclusion] || "已结束") : run.status === "in_progress" ? (isBuildRun(run) ? "编译中" : "执行中") : "排队中";
     info.append(element("strong", "", `${run.name || "GitHub Actions"} ${taskNumber}`), element("span", "", `${run.display_title || "无标题"} · ${status} · ${new Date(run.created_at).toLocaleString("zh-CN")}`));
-    const category = run.archived ? "原始任务已按规则清理；这里保留当天的构建结果与精简错误摘要，隔天不再显示"
+    const category = run.archived ? "原始任务已清理。可查看或删除当天保存的结果和错误摘要"
       : isPushBuildRun(run) ? "推送触发的检查／构建，不是已登记的上传任务；没有源码时可能只检查环境，不生成成品"
       : isBuildRun(run) ? "编译任务记录"
       : run.path === ".github/workflows/cleanup.yml" ? "清理器自身的检查记录，不是上传任务。最后一条保留到下次新构建触发回收；空闲时不会为删除自身继续运行。"
@@ -1393,9 +1393,9 @@ $("#select-failed-runs").addEventListener("click", () => {
 function confirmRunDeletion(runs) {
   const successful = runs.filter(run => run.conclusion === "success").length;
   const scope = `${state.repo.owner}/${state.repo.name} · ${state.branch} · ${runs.length} 条记录（其中 ${successful} 条成功记录）`;
-  const targets = runs.map(run => `${run.name || "GitHub Actions"} #${run.run_number} · ${run.display_title || "无标题"} · ID ${run.id}`);
+  const targets = runs.map(run => `${run.run_number ? `#${run.run_number}` : `ID ${run.id}`} · ${run.display_title || run.name || "无标题"}${run.archived ? " · 当天保存的结果摘要" : ""}`);
   const dialog = $("#delete-runs-dialog");
-  if (typeof dialog.showModal !== "function") return Promise.resolve(window.confirm(`永久删除 ${scope}？\n${targets.join("\n")}\n这会删除 Actions 记录与日志；sources/Download 中的真实产物和项目源码保留。`));
+  if (typeof dialog.showModal !== "function") return Promise.resolve(window.confirm(`删除 ${scope}？\n${targets.join("\n")}\n保存的结果会从当日日志移除。所选原始 Actions 记录和日志也会删除。`));
   $("#delete-runs-scope").textContent = scope;
   $("#delete-runs-targets").replaceChildren(...targets.map(target => element("li", "", target)));
   return new Promise(resolve => {
@@ -1492,19 +1492,64 @@ async function removeRunDiagnostics(runIds, base, branch) {
   }
   return removed;
 }
+async function removeSavedBuildResults(ids, base, branch, repository) {
+  const path = `${base}/contents/.github/iosforge-cleanup-log.json`;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (state.closed || !historyMatchesInputs() || repoBase() !== base || state.branch !== branch) throw new Error("会话已变化，已停止删除结果摘要。");
+    let item;
+    try { item = await github(`${path}?ref=${encodeURIComponent(branch)}`); }
+    catch (error) { if (error.status === 404) return; throw error; }
+    const journal = JSON.parse(decodeGitHubText(item.content));
+    if (journal.version !== 1 || !Array.isArray(journal.entries)) throw new Error("无法识别清理记录格式。");
+    if (!Array.isArray(journal.build_results)) return;
+    const results = journal.build_results.filter(run => !(ids.has(run?.id) && run?.repository?.toLowerCase() === repository
+      && run.head_branch === branch && run.archived === true));
+    if (results.length === journal.build_results.length) return;
+    if (!item.sha) throw new Error("未能读取清理记录的版本，刷新后再试。");
+    if (state.closed || !historyMatchesInputs() || repoBase() !== base || state.branch !== branch) throw new Error("会话已变化，已停止删除结果摘要。");
+    try {
+      await github(path, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ branch, sha: item.sha, message: "Remove selected iOSForge build result summaries [skip ci]",
+          content: utf8Base64(`${JSON.stringify({ ...journal, build_results: results }, null, 2)}\n`) }),
+      });
+      return;
+    } catch (error) {
+      if (![409, 422].includes(error.status) || attempt === 2) throw error;
+    }
+  }
+}
 $("#delete-selected-runs").addEventListener("click", async () => {
   if (state.busy || !historyMatchesInputs()) return;
   const targets = state.history.filter(run => selectedRuns.has(run.id) && selectableRun(run)).map(run => ({ ...run }));
   if (!targets.length) return;
   const base = repoBase(), branch = state.branch;
-  let removed = 0, skipped = 0, confirmed = false;
+  const repository = `${state.repo.owner}/${state.repo.name}`.toLowerCase();
+  const archived = targets.filter(run => run.archived);
+  let removed = 0, savedRemoved = 0, skipped = 0, confirmed = false;
   const removedBuildIds = [];
+  const forgetRun = id => {
+    selectedRuns.delete(id);
+    state.history = state.history.filter(run => run.id !== id);
+    if (state.runId !== id) return;
+    state.runId = null; state.artifacts = []; artifacts.replaceChildren(); artifactList.hidden = true; runMeta.hidden = true; downloadMessage.hidden = true;
+    buildLogs?.close(); updateLinks();
+    setStatus("idle", "已删除", "所选任务记录已删除", "可在任务记录中查看其他任务。");
+  };
   setBusy(true, "正在确认删除…");
   try {
     await verifyWorkspace({ fresh: true });
     if (!await confirmRunDeletion(targets)) return;
     confirmed = true;
-    for (const target of targets) {
+    if (archived.length) {
+      const ids = new Set(archived.map(run => run.id));
+      await removeSavedBuildResults(ids, base, branch, repository);
+      savedRemoved = archived.length;
+      ids.forEach(forgetRun);
+      renderHistory();
+    }
+    for (const target of targets.filter(run => !run.archived)) {
       if (state.closed || !historyMatchesInputs() || repoBase() !== base || state.branch !== branch) throw new Error("会话发生变化，已停止后续删除。");
       $("#history-message").textContent = `正在核对并删除 ${removed + skipped + 1} / ${targets.length}：#${target.run_number}。请保持页面打开。`;
       const current = await github(`${base}/actions/runs/${target.id}`);
@@ -1512,13 +1557,8 @@ $("#delete-selected-runs").addEventListener("click", async () => {
       if (current.id !== target.id || current.workflow_id !== target.workflow_id || current.path !== target.path || current.head_branch !== branch || current.head_sha !== target.head_sha || current.status !== "completed" || current.conclusion !== target.conclusion || (current.run_attempt || 1) !== (target.run_attempt || 1)) { skipped += 1; continue; }
       if (state.runId === target.id) buildLogs?.close();
       await github(`${base}/actions/runs/${target.id}`, { method: "DELETE" });
-      removed += 1; selectedRuns.delete(target.id); state.history = state.history.filter(run => run.id !== target.id);
+      removed += 1; forgetRun(target.id);
       if (isBuildRun(target)) removedBuildIds.push(target.id);
-      if (state.runId === target.id) {
-        state.runId = null; state.artifacts = []; artifacts.replaceChildren(); artifactList.hidden = true; runMeta.hidden = true; downloadMessage.hidden = true;
-        setStatus("idle", "已清理", "所选 Actions 记录已删除", "对应日志已删除；sources/Download 产物和源码保留。");
-        buildLogs?.close(); updateLinks();
-      }
       renderHistory();
     }
     let notification = "";
@@ -1528,9 +1568,10 @@ $("#delete-selected-runs").addEventListener("click", async () => {
       try { const count = await removeRunNotifications(removedBuildIds, base, branch); notification += `已同步清理 ${count} 条 GitHub 通知记录；空通知容器自动关闭。`; }
       catch (error) { notification += `通知记录尚未全部清理：${error.message} 手动同步需要 Token 的 Issues 读写权限，后台会在下次检查时重试。`; }
     }
-    $("#history-message").textContent = `已永久删除 ${removed} 条 Actions 记录及对应日志。${notification}${skipped ? `另有 ${skipped} 条状态已变化，未删除。` : ""}sources/Download 产物和源码保留。请刷新记录查看最新列表。`;
+    const counts = [removed ? `已永久删除 ${removed} 条 Actions 记录及日志。` : "", savedRemoved ? `已删除 ${savedRemoved} 条保存的结果与摘要。` : ""].join("");
+    $("#history-message").textContent = `${counts}${notification}${skipped ? `另有 ${skipped} 条状态已变化，未删除。` : ""}`;
   } catch (error) {
-    $("#history-message").textContent = `批量操作已停止，已确认删除 ${removed} 条。${error.message || "网络中断，最后一条结果可能未确认"} 请先刷新记录核对，不要直接重复删除。`;
+    $("#history-message").textContent = `批量操作已停止，已确认删除 ${removed + savedRemoved} 条。${error.message || "网络中断，最后一条结果可能未确认"} 请先刷新记录核对，不要直接重复删除。`;
   } finally {
     if (confirmed) { selectedRuns.clear(); historyHasMore = false; }
     renderHistory(); setBusy(false);

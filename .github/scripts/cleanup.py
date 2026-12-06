@@ -92,7 +92,7 @@ def daily_cleanup_log(api: GitHubApi, branch: str, now: datetime) -> tuple[dict,
 
 
 def save_cleanup_log(api: GitHubApi, branch: str, value: dict) -> None:
-    save_json(api, branch, LOG_PATH, value, "Update iOSForge daily cleanup log [skip ci]")
+    save_json(api, branch, LOG_PATH, value, "Update iOSForge daily cleanup log [skip ci]", preserve_build_results=True)
 
 
 def set_cleanup_workflow_enabled(api: GitHubApi, enabled: bool) -> None:
@@ -287,10 +287,17 @@ def load_json(api: GitHubApi, branch: str, path: str) -> tuple[dict | None, str]
     return decode_json_file(item), str(item.get("sha", ""))
 
 
-def save_json(api: GitHubApi, branch: str, path: str, value: dict, message: str) -> None:
-    content = base64.b64encode((json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")).decode("ascii")
+def save_json(api: GitHubApi, branch: str, path: str, value: dict, message: str, *, preserve_build_results: bool = False) -> None:
     for attempt in range(1, MAX_REF_ATTEMPTS + 1):
-        _, sha = load_json(api, branch, path)
+        current, sha = load_json(api, branch, path)
+        payload_value = value
+        if preserve_build_results:
+            # Routine audit writes may hold an older snapshot than a manual
+            # deletion. Use the saved results from the same version as the SHA.
+            payload_value = {key: field for key, field in value.items() if key != "build_results"}
+            if current and current.get("date") == value.get("date") and "build_results" in current:
+                payload_value["build_results"] = current["build_results"]
+        content = base64.b64encode((json.dumps(payload_value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")).decode("ascii")
         payload = {"message": message, "content": content, "branch": branch}
         if sha:
             payload["sha"] = sha
@@ -1044,10 +1051,10 @@ def clean(api: GitHubApi, repository: str, branch: str, current_run_id: str) -> 
     try:
         clean_registered(api, repository, branch, current_run_id)
         # workflow_run often starts just before a short retention period expires.
-        # Do not return and force a one-minute rule to wait for the next cron.
+        # Let short rules such as five minutes finish without a delayed cron.
         # The overall wait is bounded; long retention still uses the timer.
         if os.environ.get("IOSFORGE_WAIT_FOR_RETENTION") == "true":
-            deadline = time.monotonic() + 125
+            deadline = time.monotonic() + 360
             for _ in range(3):
                 config_value, _ = load_json(api, branch, CONFIG_PATH)
                 config = validated_config(config_value)
