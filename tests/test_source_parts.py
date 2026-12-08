@@ -84,6 +84,9 @@ class SourcePartsTests(unittest.TestCase):
                 }[path]
         self.assertEqual(cleanup.source_snapshot(Api(), "main", "sources/P"), {"path": "sources/P", "sha": "owned"})
         self.assertEqual(len(calls), 5, "Cleanup never walks 100k project files to delete its owned directory")
+        calls.clear()
+        self.assertEqual(cleanup.source_snapshot(Api(), "main", "sources/P", commit_sha="head"), {"path": "sources/P", "sha": "owned"})
+        self.assertEqual(calls, ["/git/commits/head", "/git/trees/root", "/git/trees/sources"])
 
     def test_batched_binary_restore_and_repeat(self):
         payload = b"\0\xff\x13hello"

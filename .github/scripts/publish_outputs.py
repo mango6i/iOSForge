@@ -102,10 +102,10 @@ def encoded_path(path: str) -> str:
     return "/".join(quote(part, safe="") for part in path.split("/"))
 
 
-def load_manifest(api: GitHubApi, branch: str, run_id: str) -> tuple[str, dict] | None:
+def load_manifest(api: GitHubApi, branch: str, run_id: str, *, head: str) -> tuple[str, dict] | None:
     path = f"{MANIFEST_DIRECTORY}/{run_id}.json"
     try:
-        item = api.request("GET", f"/contents/{encoded_path(path)}?ref={quote(branch, safe='')}")
+        item = api.request("GET", f"/contents/{encoded_path(path)}?ref={quote(head, safe='')}")
     except ApiError as error:
         if error.status == 404:
             return None
@@ -117,6 +117,17 @@ def load_manifest(api: GitHubApi, branch: str, run_id: str) -> tuple[str, dict] 
         raise RuntimeError(f"Cleanup metadata for run {run_id} is invalid.") from error
     if not isinstance(manifest, dict) or manifest.get("run_id") != int(run_id) or manifest.get("branch") != branch:
         raise RuntimeError(f"Cleanup metadata for run {run_id} does not match this build.")
+    if manifest.get("repository") and str(manifest["repository"]).lower() != api.repository.lower():
+        raise RuntimeError(f"Cleanup metadata for run {run_id} belongs to a different repository.")
+    checkpoint = manifest.get("cleanup_pending")
+    receipt = checkpoint.get("result") if isinstance(checkpoint, dict) else None
+    if checkpoint and (
+        not isinstance(receipt, dict)
+        or int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")) <= receipt.get("run_attempt", 1)
+    ):
+        raise RuntimeError(f"Cleanup has already started for run {run_id}.")
+    if checkpoint:
+        manifest.pop("cleanup_pending")
     return path, manifest
 
 
@@ -131,26 +142,6 @@ def publish(api: GitHubApi, branch: str, run_id: str, files: list[Path]) -> list
         )
         blobs.append((path.name, blob["sha"]))
 
-    manifest_entry = None
-    loaded_manifest = load_manifest(api, branch, run_id)
-    if loaded_manifest:
-        manifest_path, manifest = loaded_manifest
-        manifest["status"] = "success"
-        manifest["completed_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-        manifest["outputs"] = [
-            {"path": f"{destination}/{name}", "sha": sha}
-            for name, sha in blobs
-        ]
-        manifest_blob = api.request(
-            "POST",
-            "/git/blobs",
-            {
-                "content": json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-                "encoding": "utf-8",
-            },
-        )
-        manifest_entry = {"path": manifest_path, "mode": "100644", "type": "blob", "sha": manifest_blob["sha"]}
-
     encoded_branch = quote(branch, safe="")
     for attempt in range(1, MAX_ATTEMPTS + 1):
         ref = api.request("GET", f"/git/ref/heads/{encoded_branch}")
@@ -160,8 +151,21 @@ def publish(api: GitHubApi, branch: str, run_id: str, files: list[Path]) -> list
             {"path": f"{destination}/{name}", "mode": "100644", "type": "blob", "sha": sha}
             for name, sha in blobs
         ]
-        if manifest_entry:
-            entries.append(manifest_entry)
+        loaded_manifest = load_manifest(api, branch, run_id, head=head)
+        if loaded_manifest:
+            manifest_path, manifest = loaded_manifest
+            manifest["status"] = "success"
+            manifest["completed_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            outputs = {output["path"]: output["sha"] for output in manifest.get("outputs", [])}
+            outputs.update((entry["path"], entry["sha"]) for entry in entries)
+            manifest["outputs"] = [{"path": path, "sha": sha} for path, sha in sorted(outputs.items())]
+            manifest_blob = api.request("POST", "/git/blobs", {
+                "content": json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                "encoding": "utf-8",
+            })
+            entries.append({"path": manifest_path, "mode": "100644", "type": "blob", "sha": manifest_blob["sha"]})
+        elif os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+            raise RuntimeError(f"Missing cleanup metadata for run {run_id}; outputs were not published.")
         tree = api.request(
             "POST",
             "/git/trees",

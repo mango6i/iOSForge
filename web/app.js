@@ -32,7 +32,7 @@ const cleanupConfigPath = ".github/iosforge-cleanup.json";
 const cleanupDefaults = Object.freeze({ version: 1, enabled: true, delete_failed_runs: true, success_retention_minutes: 60, notify_via_github: true });
 const preferencesKey = "iosforge.preferences.v1";
 
-const state = { token: "", repo: null, branch: "main", runId: null, busy: false, cleanupBusy: false, knownRuns: new Set(), phase: "idle", artifacts: [], history: [], projects: [], cleanupSha: "" };
+const state = { token: "", repo: null, branch: "main", runId: null, busy: false, cleanupBusy: false, phase: "idle", artifacts: [], history: [], projects: [], cleanupSha: "" };
 const selectedRuns = new Set();
 let historyPage = 0, historyHasMore = false;
 let selectedSource = null;
@@ -457,14 +457,16 @@ async function verifyWorkspace({ upload = false, fresh = false, requireBuild = t
     if (upload && !requireUploadConsent()) throw new Error("请先阅读上传说明，并勾选唯一的“确认提交”选项。");
     return cached.repository;
   }
-  const base = repoBase(), previous = state.workspace;
+  const base = repoBase(), previous = state.workspace, { token, branch } = state;
   const proof = detected && Date.now() - detected.checkedAt >= 0 && Date.now() - detected.checkedAt < 10000 ? detected : null;
   const [user, repository, workflow] = await Promise.all([
     proof ? proof.user : github("/user"),
     proof ? proof.repository : github(base),
     !requireBuild ? null : proof ? proof.workflow : github(`${base}/actions/workflows/build.yml`),
   ]);
-  if (state.closed || !historyMatchesInputs()) throw new Error("账号或仓库输入已变化，请重新检查。");
+  if (state.closed || !historyMatchesInputs() || repoBase() !== base || state.token !== token || state.branch !== branch) {
+    throw new Error("账号、仓库或分支输入已变化，请重新检查。");
+  }
   if (!Number.isSafeInteger(user.id) || !user.login || repository.owner?.id !== user.id || repository.owner?.type !== "User" || repository.owner.login.toLowerCase() !== user.login.toLowerCase()) {
     invalidateWorkspace();
     throw new Error("只能使用当前 Token 所属用户自己名下的个人仓库，不能使用网站作者、其他用户或组织的仓库。请填写你自己的用户名/仓库名。");
@@ -604,32 +606,51 @@ function formatSize(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-async function loadCurrentOutputs() {
-  const ref = await github(`${repoBase()}/git/ref/heads/${encodeURIComponent(state.branch)}`);
+async function loadCurrentOutputs(run) {
+  const base = repoBase(), { branch, token } = state;
+  const request = path => github(`${base}${path}`, { headers: { Authorization: `Bearer ${token}` } });
+  const ref = await request(`/git/ref/heads/${encodeURIComponent(branch)}`);
   const head = ref.object?.sha;
   if (!/^[0-9a-f]{40}$/i.test(head || "")) throw new Error("无法读取分支最新版本，请稍后重试。");
-  const commit = await github(`${repoBase()}/git/commits/${head}`);
+  let owned = null;
+  if (run?.event === "workflow_dispatch" && Number.isSafeInteger(run.id)) {
+    try {
+      const item = await request(`/contents/.github/iosforge-runs/${run.id}.json?ref=${head}`);
+      const manifest = JSON.parse(decodeGitHubText(item.content));
+      if (manifest.run_id !== run.id || manifest.branch !== branch ||
+          (manifest.repository && `/repos/${manifest.repository}`.toLowerCase() !== base.toLowerCase()) ||
+          !Array.isArray(manifest.outputs)) throw new Error("构建产物记录的仓库或分支不匹配。");
+      owned = new Map(manifest.outputs.map(output => [output?.path, output?.sha]));
+      if (!owned.size) return { items: [], shared: false };
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+  }
+  const result = items => ({ items, shared: owned === null });
+  const commit = await request(`/git/commits/${head}`);
   const rootTree = commit.tree?.sha;
   if (!/^[0-9a-f]{40}$/i.test(rootTree || "")) throw new Error("无法读取仓库文件树，请稍后重试。");
-  const root = await github(`${repoBase()}/git/trees/${rootTree}`);
+  const root = await request(`/git/trees/${rootTree}`);
   const sourcesRoot = root.tree?.find(item => item.path === "sources" && item.type === "tree" && item.mode === "040000");
-  if (!sourcesRoot) return [];
+  if (!sourcesRoot) return result([]);
   if (!/^[0-9a-f]{40}$/i.test(sourcesRoot.sha || "")) throw new Error("sources 目录信息不完整，请稍后重试。");
-  const sources = await github(`${repoBase()}/git/trees/${sourcesRoot.sha}`);
+  const sources = await request(`/git/trees/${sourcesRoot.sha}`);
   const downloadRoot = sources.tree?.find(item => item.path === "Download" && item.type === "tree" && item.mode === "040000");
-  if (!downloadRoot) return [];
+  if (!downloadRoot) return result([]);
   if (!/^[0-9a-f]{40}$/i.test(downloadRoot.sha || "")) throw new Error("sources/Download 目录信息不完整，请稍后重试。");
-  const tree = await github(`${repoBase()}/git/trees/${downloadRoot.sha}`);
-  return (tree.tree || [])
+  const tree = await request(`/git/trees/${downloadRoot.sha}`);
+  if (tree.truncated || !Array.isArray(tree.tree)) throw new Error("产物目录信息不完整，请稍后重试。");
+  return result(tree.tree
     .filter(item => {
       const name = String(item.path || "");
-      return item.type === "blob" && /^[0-9a-f]{40}$/i.test(item.sha || "") && !name.includes("/") && /\.(?:ipa|deb|dylib)$/i.test(name);
+      return item.type === "blob" && /^[0-9a-f]{40}$/i.test(item.sha || "") && !name.includes("/") && /\.(?:ipa|deb|dylib)$/i.test(name)
+        && (!owned || owned.get(`sources/Download/${name}`) === item.sha);
     })
     .map(item => {
       const name = item.path;
-      return { id: `sources/Download/${name}`, name, path: `sources/Download/${name}`, sha: item.sha, size_in_bytes: item.size, kind: name.split(".").at(-1).toUpperCase() };
+      return { id: `sources/Download/${name}`, name, path: `sources/Download/${name}`, sha: item.sha, head, size_in_bytes: item.size, kind: name.split(".").at(-1).toUpperCase() };
     })
-    .sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+    .sort((a, b) => a.name.localeCompare(b.name, "zh-CN")));
 }
 
 function renderArtifacts(items) {
@@ -661,9 +682,9 @@ function renderArtifacts(items) {
 
 function downloadArtifact(id) {
   const artifact = state.artifacts.find(item => String(item.id) === String(id));
-  if (!state.runId || !state.repo || !artifact?.path) throw new Error("产物信息已变化，请重新打开本次构建。");
+  if (!state.runId || !state.repo || !artifact?.path || !/^[0-9a-f]{40}$/i.test(artifact.head)) throw new Error("产物信息已变化，请重新打开本次构建。");
   const anchor = element("a");
-  anchor.href = `https://github.com/${encodeURIComponent(state.repo.owner)}/${encodeURIComponent(state.repo.name)}/raw/refs/heads/${encodePath(state.branch)}/${encodePath(artifact.path)}`;
+  anchor.href = `https://github.com/${encodeURIComponent(state.repo.owner)}/${encodeURIComponent(state.repo.name)}/raw/${artifact.head}/${encodePath(artifact.path)}`;
   anchor.download = artifact.name;
   anchor.target = "_blank";
   anchor.rel = "noreferrer";
@@ -734,9 +755,14 @@ async function waitForRun() {
         if (run.conclusion === "success") {
           setStatus("running", "整理中", "编译完成，正在获取产物", "正在读取本次构建的可下载文件。", "artifacts");
           try {
-            const items = await loadCurrentOutputs();
+            const { items, shared } = await loadCurrentOutputs(run);
+            if (state.closed) return;
             renderArtifacts(items);
-            setStatus("success", "已完成", items.length ? "构建完成，作品已就绪" : "构建完成，暂无产物", items.length ? "sources/Download 中的当前成品已列在下方，可直接下载。" : "sources/Download 中没有成品，请查看 GitHub 日志。", items.length ? "success" : "empty");
+            const detail = shared
+              ? "这个任务没有可核对的产物登记。下方如有文件，属于分支的共享成品目录。"
+              : items.length ? "已核对本次构建记录和实际文件，可以直接下载。"
+              : "本次构建没有可下载的产物，文件可能已清理或被新版本替换。";
+            setStatus("success", "已完成", items.length && !shared ? "构建完成，作品已就绪" : "任务已完成", detail, items.length ? "success" : "empty");
           } catch (error) {
             setStatus("success", "已完成", "编译已完成", "sources/Download 中的产物列表暂时无法读取，请稍后刷新。", "empty");
           }
@@ -846,9 +872,6 @@ form.addEventListener("submit", async (event) => {
       $("#upload-selection-status").textContent = "上次源码已保存。上传新版本时，请重新选择文件。";
       updateSourceMode();
     }
-    const existing = await github(runsQuery());
-    state.knownRuns = new Set((existing.workflow_runs || []).map((run) => run.id));
-    state.startedAt = Date.now();
     dispatchRequested = true;
     const dispatchedRun = await github(`${repoBase()}/actions/workflows/build.yml/dispatches`, {
       method: "POST",
@@ -1078,11 +1101,11 @@ function editCleanupControls() {
 }
 document.querySelectorAll('input[name="cleanup-unit"], #cleanup-enabled, #cleanup-failed, #cleanup-notify').forEach(input => input.addEventListener("change", editCleanupControls));
 $("#cleanup-value").addEventListener("input", editCleanupControls);
-async function setCleanupWorkflowEnabled(enabled, request = github, base = repoBase()) {
+async function enableCleanupWorkflow(request = github, base = repoBase()) {
   const path = `${base}/actions/workflows/cleanup.yml`;
-  const matches = workflow => enabled ? workflow?.state === "active" : String(workflow?.state || "").startsWith("disabled");
+  const matches = workflow => workflow?.state === "active";
   if (matches(await request(path))) return;
-  try { await request(`${path}/${enabled ? "enable" : "disable"}`, { method: "PUT" }); }
+  try { await request(`${path}/enable`, { method: "PUT" }); }
   catch (error) {
     if (error?.status === 403 && matches(await request(path))) return;
     throw error;
@@ -1142,7 +1165,7 @@ $("#save-cleanup").addEventListener("click", async () => {
     rememberCleanupConfig(config, state.cleanupSha);
     let dispatched = false;
     if (config.enabled) {
-      await setCleanupWorkflowEnabled(true, request, base);
+      await enableCleanupWorkflow(request, base);
       try {
         await request(`${base}/actions/workflows/cleanup.yml/dispatches`, {
           method: "POST",
@@ -1153,15 +1176,13 @@ $("#save-cleanup").addEventListener("click", async () => {
       } catch (error) {
         if (error?.status !== 404) throw error;
       }
-    } else {
-      await setCleanupWorkflowEnabled(false, request, base);
     }
     if (!sameScope()) return;
     $("#cleanup-runtime").textContent = config.enabled ? "后台：已请求检查，等待结果" : "后台：已停用";
     buildLogs?.connect?.({ base, repoName: `${repo.owner}/${repo.name}`, branch, token });
     const notification = config.notify_via_github ? "成功和失败会写入 GitHub 通知 Issue；账户启用 Email 后由 GitHub 发信。" : "GitHub 结果通知已关闭。";
-    const schedule = config.enabled ? `构建结束触发检查，短保留时间等到期后复查；每 10 分钟巡检兜底${dispatched ? "，并已提交检查" : ""}。GitHub 排队可能延迟，并非精确到秒的定时器` : "后台自动清理已停用";
-    const idle = config.enabled ? "没有待管理构建时定时器会停止；下一次构建会自动开启。" : "";
+    const schedule = config.enabled ? `构建结束触发检查，短保留时间等到期后复查；每 10 分钟巡检兜底${dispatched ? "，并已提交检查" : ""}。GitHub 排队可能延迟，并非精确到秒的定时器` : "当前分支已停用自动清理";
+    const idle = config.enabled ? "仓库各分支都没有待管理构建时，定时器会停止。" : "";
     setCleanupState(config.enabled ? "success" : "", config.enabled ? "规则已启用" : "已停用", `${schedule}；${idle}失败任务${config.delete_failed_runs ? "完成后立即清理" : "保留"}；成功任务保留 ${cleanupRetentionLabel(minutes)}。${notification}`);
   } catch (error) {
     if (!sameScope()) return;
@@ -1250,6 +1271,11 @@ $("#delete-project").addEventListener("click", async () => {
     if (!await confirmProjectDeletion(selected)) return;
     $("#project-message").textContent = `正在删除 ${selected.path} 和 sources/Download 中的全部构建产物…`;
     const result = await IOSForgeUpload.removeProject({ api: github, base: repoBase(), branch: state.branch, project: selected.name, expectedSha: selected.sha });
+    if (result.outputsRemoved && state.artifacts.length) {
+      renderArtifacts([]);
+      downloadMessage.hidden = true;
+      if (state.phase === "success") setStatus("success", "已完成", "当前分支的成品已清除", "删除项目时已清空共享产物目录。", "empty");
+    }
     state.projects = state.projects.filter(project => project.name !== selected.name);
     if ($("#source-directory").value.trim() === selected.path) $("#source-directory").value = "";
     renderProjects();
@@ -1617,12 +1643,12 @@ artifacts.addEventListener("click", async event => {
     await github(`${repoBase()}/contents/${encodePath(artifact.path)}`, {
       method: "DELETE",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: `Delete ${artifact.path} from iOSForge`, sha: artifact.sha, branch: state.branch }),
+      body: JSON.stringify({ message: `Delete ${artifact.path} from iOSForge [skip ci]`, sha: artifact.sha, branch: state.branch }),
     });
     renderArtifacts(state.artifacts.filter(item => item.id !== artifact.id));
     downloadMessage.dataset.kind = "success";
     downloadMessage.textContent = `已从 sources/Download 永久删除 ${artifact.name}。最后一个文件删掉后 Download 文件夹会自动消失；源码、构建记录和已下载文件未受影响。`;
-    if (!state.artifacts.length && state.phase === "success") setStatus("success", "已完成", "成品目录已清空", "sources/Download 已无构建文件；空文件夹会自动消失。", "empty");
+    if (!state.artifacts.length && state.phase === "success") setStatus("success", "已完成", "当前列表已无可下载产物", "可在仓库的 sources/Download 查看其他文件。", "empty");
   } catch (error) {
     downloadMessage.hidden = false;
     downloadMessage.dataset.kind = "error";

@@ -689,7 +689,7 @@
     const created = await api(`${base}/git/commits`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: `Delete ${target} from iOSForge`, tree: createdTree.sha, parents: [snapshot.head] }),
+      body: JSON.stringify({ message: `Delete ${target} from iOSForge [skip ci]`, tree: createdTree.sha, parents: [snapshot.head] }),
     });
     if ((await api(snapshot.refPath)).object?.sha !== snapshot.head) fail("删除期间分支出现了新提交，已停止更新以保护最新修改。请刷新后重试。");
     try {

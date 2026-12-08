@@ -85,7 +85,9 @@ class ResultReceipts(unittest.TestCase):
             repository = "owner/Private"
             fail_tree = True
 
-            def request(self, method, path, payload=None):
+            def request(self, method, path, payload=None, *, allow_404=False):
+                if method == "GET" and path == "/actions/runs/8":
+                    return runs[0] if runs else None
                 if method == "DELETE":
                     self.assert_checkpoint()
                     runs.clear()
@@ -124,3 +126,57 @@ class ResultReceipts(unittest.TestCase):
         self.assertEqual(saved["entries"][0]["deleted_run_numbers"], {"8": 3})
         self.assertIn("Preferences", saved["build_results"][0]["diagnostic_jobs"][0]["text"])
         self.assertEqual(saved["build_results"][0]["request_id"], "b" * 24)
+
+    def test_cleanup_revalidates_attempt_before_deleting(self):
+        run, manifest = self.fixture()
+        api = unittest.mock.Mock()
+        api.repository = "owner/Private"
+        api.request.side_effect = [run, dict(run, run_attempt=2, status="in_progress")]
+        with patch.object(c, "daily_cleanup_log", return_value=({"entries": []}, False)), \
+             patch.object(c, "load_json", return_value=(dict(c.DEFAULT_CONFIG, notify_via_github=False), "")), \
+             patch.object(c, "list_manifests", return_value={8: dict(manifest, _path="meta")}), \
+             patch.object(c, "list_runs", return_value=[run]), \
+             patch.object(c, "prune_cleanup_history", return_value=[]), \
+             patch.object(c, "prune_build_notifications", return_value=0), \
+             patch.object(c, "save_json"), patch.object(c, "record_cleanup_check"), \
+             patch.object(c, "cleanup_tree") as cleanup_tree, patch.object(c, "stop_cleanup_if_idle"):
+            c.clean_registered(api, api.repository, "main", "99")
+        self.assertEqual([item.args[0] for item in api.request.call_args_list], ["GET", "GET"])
+        cleanup_tree.assert_not_called()
+
+    def test_old_source_manifest_and_overlapping_source_are_preserved(self):
+        _, manifest = self.fixture()
+        project, nested = "sources/P", "sources/P/Inner"
+        api = unittest.mock.Mock()
+        api.request.side_effect = [
+            {"sha": "deleted-tree"}, {"sha": "created"}, {"object": {"sha": "head"}}, {},
+        ]
+        for extra, historical_sha in [({}, "different-source"), ({"source_head_sha": "commit"}, "current-source")]:
+            with self.subTest(extra=extra):
+                api.reset_mock()
+                api.request.side_effect = [{"sha": "deleted-tree"}, {"sha": "created"}, {"object": {"sha": "head"}}, {}]
+                stale = dict(manifest, source={"path": project, "sha": "current-source"}, _path="meta", **extra)
+                active = {9: {"source": {"path": nested}}} if extra else {}
+                manifests = {8: stale, **active}
+                entries = {project: {"type": "tree", "sha": "current-source"}, "meta": {"type": "blob"}}
+                with patch.object(c, "branch_tree", return_value=("head", "tree", entries)), \
+                     patch.object(c, "list_manifests", return_value=manifests), \
+                     patch.object(c, "source_snapshot", return_value={"path": project, "sha": historical_sha}):
+                    changes, _ = c.cleanup_tree(api, "main", {8}, manifests, completed_runs={8: {"head_sha": "commit"}})
+                self.assertEqual(changes, 0)
+                tree = api.request.call_args_list[0].args[2]["tree"]
+                self.assertEqual([entry["path"] for entry in tree], ["meta"])
+
+    def test_branch_with_pending_work_keeps_shared_timer_active(self):
+        with patch.object(c, "cleanup_branches", return_value=iter(["main", "feature/test"])), \
+             patch.object(c, "branch_has_cleanup_work", side_effect=lambda _, branch: branch != "main"), \
+             patch.object(c, "set_cleanup_workflow_enabled") as toggle:
+            self.assertFalse(c.stop_cleanup_if_idle(object(), "main"))
+        toggle.assert_not_called()
+
+    def test_scheduled_cleanup_sweeps_active_nondefault_branches(self):
+        with patch.object(c, "cleanup_branches", return_value=iter(["main", "feature/test", "unused"])), \
+             patch.object(c, "branch_has_cleanup_work", side_effect=lambda _, branch: branch == "feature/test"), \
+             patch.object(c, "clean") as clean:
+            c.scheduled_cleanup(object(), "owner/build", "main", "42")
+        self.assertEqual([call.args[2] for call in clean.call_args_list], ["main", "feature/test"])

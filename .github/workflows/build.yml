@@ -61,7 +61,7 @@ permissions:
   actions: write
 concurrency:
   group: iosforge-build-${{ github.ref }}
-  cancel-in-progress: false
+  queue: max
 env:
   IOSFORGE_EXPECTED_VISIBILITY: ${{ github.event.repository.private && 'private' || 'public' }}
 jobs:

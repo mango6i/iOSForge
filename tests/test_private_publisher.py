@@ -1,9 +1,11 @@
+import base64
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import unittest
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('private_publisher', Path(__file__).resolve().parents[1] / '.github/scripts/publish_outputs.py')
@@ -15,6 +17,38 @@ cleanup_spec.loader.exec_module(cleanup)
 
 
 class PrivatePublisherTests(unittest.TestCase):
+    def test_publisher_merges_parallel_jobs_after_branch_update(self):
+        manifest = {"run_id": 11, "branch": "main", "repository": "owner/build", "outputs": []}
+        written = []
+
+        class Api:
+            repository = "owner/build"
+            head = "before"
+
+            def request(self, method, path, payload=None):
+                if path == "/git/ref/heads/main":
+                    return {"object": {"sha": self.head}}
+                if path == f"/git/commits/{self.head}":
+                    return {"tree": {"sha": f"{self.head}-tree"}}
+                if path == f"/contents/.github/iosforge-runs/11.json?ref={self.head}":
+                    return {"content": base64.b64encode(json.dumps(manifest).encode()).decode()}
+                if path == "/git/blobs" and payload["encoding"] == "utf-8":
+                    written.append(json.loads(payload["content"]))
+                if method == "PATCH" and self.head == "before":
+                    self.head = "after"
+                    manifest["outputs"] = [{"path": "sources/Download/Plugin.deb", "sha": "plugin"}]
+                    manifest["diagnostics"] = {"version": 1}
+                    raise publisher.ApiError(422, "branch advanced")
+                return {"sha": "created"}
+
+        with TemporaryDirectory() as directory, patch.object(publisher.time, "sleep"):
+            path = Path(directory) / "App.ipa"
+            path.write_bytes(b"fixture")
+            self.assertEqual(publisher.publish(Api(), "main", "11", [path]), ["sources/Download/App.ipa"])
+        self.assertEqual([item["path"] for item in written[-1]["outputs"]],
+                         ["sources/Download/App.ipa", "sources/Download/Plugin.deb"])
+        self.assertEqual(written[-1]["diagnostics"], {"version": 1})
+
     def test_cleanup_never_deletes_or_modifies_public_repository(self):
         requests = []
         def respond(request, **kwargs):

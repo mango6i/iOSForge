@@ -11,6 +11,7 @@ on:
       - '.github/scripts/cleanup.py'
       - '.github/scripts/publish_outputs.py'
       - '.github/workflows/build.yml'
+      - '.github/workflows/cleanup.yml'
       - '.github/workflows/feature-checks.yml'
   workflow_dispatch:
 permissions:
