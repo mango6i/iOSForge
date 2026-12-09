@@ -39,6 +39,7 @@ DEFAULT_CONFIG = {
 NOTIFICATION_ISSUE_TITLE = "iOSForge 构建通知"
 NOTIFICATION_MARKER = "<!-- iosforge-notifications:v2 -->"
 NOTIFICATION_RUN = re.compile(r"^<!--\s*iosforge-run:(\d+)\s*-->", re.MULTILINE)
+NOTIFICATION_ATTEMPT = re.compile(r"^<!--\s*iosforge-attempt:(\d+)\s*-->", re.MULTILINE)
 
 
 def notification_hub_body() -> str:
@@ -57,6 +58,12 @@ class ApiError(RuntimeError):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+
+def issues_unavailable(error: ApiError) -> bool:
+    return error.status in {404, 410} or (
+        error.status == 403 and "rate limit" not in str(error).lower()
+    )
 
 
 def required_env(name: str) -> str:
@@ -366,6 +373,7 @@ def record_build(api: GitHubApi, branch: str, run_id: str) -> None:
         raise RuntimeError("IOSFORGE_RUN_ID must be numeric.")
     source_path = safe_source_path(os.environ.get("IOSFORGE_SOURCE_DIRECTORY", ""))
     head_sha = required_env("GITHUB_SHA")
+    path = f"{MANIFEST_DIRECTORY}/{run_id}.json"
     manifest = {
         "version": 1,
         "run_id": int(run_id),
@@ -379,10 +387,21 @@ def record_build(api: GitHubApi, branch: str, run_id: str) -> None:
         "source_head_sha": head_sha,
         "outputs": [],
     }
+    # Re-running only some jobs can leave successful files from the original
+    # run in Download. Keep tracking them even when the registration job runs again.
+    previous, _ = load_json(api, branch, path)
+    if (previous and previous.get("run_id") == manifest["run_id"]
+            and isinstance(previous.get("repository"), str)
+            and previous["repository"].casefold() == manifest["repository"].casefold()
+            and previous.get("branch") == branch
+            and previous.get("request_id", "") == manifest["request_id"]
+            and previous.get("source_head_sha", head_sha) == head_sha
+            and isinstance(previous.get("outputs"), list)):
+        manifest["outputs"] = previous["outputs"]
     save_json(
         api,
         branch,
-        f"{MANIFEST_DIRECTORY}/{run_id}.json",
+        path,
         manifest,
         f"Record iOSForge cleanup metadata for run {run_id} [skip ci]",
     )
@@ -567,10 +586,6 @@ def notification_issue(api: GitHubApi, title: str, first_body: str, owner: str =
         number = match.get("number")
         if not isinstance(number, int):
             raise RuntimeError("The iOSForge notification issue is invalid.")
-        if match.get("title") != title:
-            # Comments on a closed thread still carry the actual build result.
-            # Do not send a misleading Reopened/Closed pair for every build.
-            api.request("PATCH", f"/issues/{number}", {"title": title})
         return number, False
     created = api.request(
         "POST",
@@ -587,12 +602,18 @@ def notification_issue(api: GitHubApi, title: str, first_body: str, owner: str =
     return number, True
 
 
-def notified_run_ids(api: GitHubApi, issue_number: int) -> set[int]:
-    notified: set[int] = set()
-    pattern = re.compile(r"<!--\s*iosforge-run:(\d+)\s*-->")
+def notified_attempts(api: GitHubApi, issue_number: int) -> set[tuple[int, int]]:
+    notified: set[tuple[int, int]] = set()
+
+    def record(body: str) -> None:
+        match = NOTIFICATION_RUN.search(body)
+        if match:
+            attempt = NOTIFICATION_ATTEMPT.search(body)
+            notified.add((int(match[1]), int(attempt[1]) if attempt else 1))
+
     issue = api.request("GET", f"/issues/{issue_number}")
     if own_notification_issue(issue):
-        notified.update(int(value) for value in pattern.findall(str(issue.get("body", ""))))
+        record(str(issue.get("body", "")))
     for page in range(1, 101):
         comments = api.request("GET", f"/issues/{issue_number}/comments?per_page=100&page={page}")
         if not isinstance(comments, list):
@@ -600,10 +621,7 @@ def notified_run_ids(api: GitHubApi, issue_number: int) -> set[int]:
         for comment in comments:
             if not isinstance(comment, dict) or comment.get("user", {}).get("login") != "github-actions[bot]":
                 continue
-            body = str(comment.get("body", "")) if isinstance(comment, dict) else ""
-            match = pattern.search(body)
-            if match:
-                notified.add(int(match.group(1)))
+            record(str(comment.get("body", "")))
         if len(comments) < 100:
             break
     return notified
@@ -639,7 +657,7 @@ def notify_builds(
         if isinstance(run.get("id"), int)
         and run.get("id") in manifests
         and manifests[run["id"]].get("notify_via_github", True) is True
-        and not manifests[run["id"]].get("cleanup_pending")
+        and not cleanup_checkpoint_matches(manifests[run["id"]], run)
         and run.get("status") == "completed"
         and run.get("path") == ".github/workflows/build.yml"
     ]
@@ -649,15 +667,13 @@ def notify_builds(
     first = min(candidates, key=lambda item: item["id"])
     first_body = build_notification_body(owner, config, first, manifests[first["id"]])
     issue_number, created = notification_issue(api, build_notification_title(first, manifests[first["id"]]), first_body, owner)
-    notified = notified_run_ids(api, issue_number)
+    notified = notified_attempts(api, issue_number)
     if created:
-        notified.add(first["id"])
+        notified.add((first["id"], first.get("run_attempt") or 1))
     sent = int(created)
     for run in sorted(candidates, key=lambda item: item["id"]):
         run_id = run.get("id")
-        if (
-            run_id in notified
-        ):
+        if (run_id, run.get("run_attempt") or 1) in notified:
             continue
         body = build_notification_body(owner, config, run, manifests[run_id])
         # GitHub derives the email subject from the Issue title, not the body.
@@ -672,6 +688,14 @@ def notify_builds(
         api.request("POST", f"/issues/{issue_number}/comments", {"body": body})
         sent += 1
     return sent
+
+
+def cleanup_checkpoint_matches(manifest: dict, run: dict) -> bool:
+    checkpoint = manifest.get("cleanup_pending")
+    if not isinstance(checkpoint, dict):
+        return False
+    receipt = checkpoint.get("result")
+    return isinstance(receipt, dict) and receipt.get("run_attempt", 1) == (run.get("run_attempt") or 1)
 
 
 def diagnostic_jobs(manifest: dict, run: dict) -> list[dict]:
@@ -738,6 +762,7 @@ def build_notification_body(owner: str, config: dict, run: dict, manifest: dict)
     return "\n".join(
         [
             f"<!-- iosforge-run:{run_id} -->",
+            f"<!-- iosforge-attempt:{run.get('run_attempt') or 1} -->",
             f"@{owner}",
             "",
             f"### {heading}",
@@ -779,7 +804,8 @@ def prune_build_notifications(api: GitHubApi, branch: str, run_ids: set[int] | N
         try:
             batch = api.request("GET", f"/issues?state=all&per_page=100&page={page}")
         except ApiError as error:
-            if error.status in {404, 410}:
+            if issues_unavailable(error):
+                print(f"GitHub Issues unavailable (HTTP {error.status}); notification cleanup skipped.", file=sys.stderr)
                 return 0
             raise
         if not isinstance(batch, list):
@@ -1042,7 +1068,7 @@ def clean_registered(api: GitHubApi, repository: str, branch: str, current_run_i
     try:
         notifications = notify_builds(api, repository, config, runs, manifests)
     except ApiError as error:
-        if error.status not in {403, 404, 410}:
+        if not issues_unavailable(error):
             raise
         notifications = 0
         print(f"GitHub Issues notification unavailable (HTTP {error.status}); cleanup continues.", file=sys.stderr)

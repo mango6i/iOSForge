@@ -285,8 +285,11 @@ function showCleanupRuntime(runtime) {
 function cleanupMinutesFromControls() {
   const unit = cleanupUnitValue();
   if (unit === "immediate") return 0;
-  const value = Number.parseInt($("#cleanup-value").value, 10);
-  if (!Number.isSafeInteger(value) || value < 1) throw new Error("成功任务保留时间必须是大于 0 的整数。");
+  const input = $("#cleanup-value").value.trim();
+  const value = Number(input);
+  if (!/^\d+$/.test(input) || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error("成功任务保留时间必须是大于 0 的整数。");
+  }
   const multiplier = { minute: 1, hour: 60, day: 1440 }[unit];
   const minutes = value * multiplier;
   if (!Number.isSafeInteger(minutes) || minutes > 525600) throw new Error("成功任务最长可保留 365 天。");
@@ -439,6 +442,14 @@ function schedulePublicCleanupSettings() {
 
 function invalidateWorkspace() {
   state.workspace = null;
+  const hadBuildView = state.runId || state.artifacts.length;
+  state.runId = null;
+  state.artifacts = [];
+  artifacts.replaceChildren();
+  artifactList.hidden = true;
+  runMeta.hidden = true;
+  downloadMessage.hidden = true;
+  if (hadBuildView && !state.closed) setStatus("idle", "待命", "请核对当前仓库与分支", "核对后可从任务记录重新打开构建。");
   const visibility = $("#repository-visibility");
   if (visibility) { visibility.textContent = "未检测"; visibility.dataset.visibility = "unknown"; }
   $("#workspace-status").textContent = "尚未核对账号和仓库。填写自己的仓库与 Token 后，点击“检查我的仓库”。";
@@ -485,7 +496,7 @@ async function verifyWorkspace({ upload = false, fresh = false, requireBuild = t
   state.workspace = { id: repository.id, private: repository.private, login: user.login, repository, buildReady: !!workflow, checkedAt: Date.now() };
   if (repository.private) rememberPrivateTarget(repository);
   $("#workspace-status").dataset.visibility = repository.private ? "private" : "public";
-  $("#workspace-status").textContent = `已核对 ${user.login} · ${repository.full_name} · ${repository.private ? "Private 私有（隐藏）" : "Public 公开"} · ${workflow ? "编译工作流已启用" : "可独立保存清理规则"}。源码、日志、清理与产物均使用这个仓库。`;
+  $("#workspace-status").textContent = `已核对 ${user.login} · ${repository.full_name} · ${repository.private ? "Private 私有（隐藏）" : "Public 公开"} · ${workflow ? "编译工作流已启用" : "仓库身份已确认"}。源码、日志、清理与产物均使用这个仓库。`;
   $("#workspace-status").title = "Token 不会改变仓库可见性。操作始终使用当前目标，写入前重新核对公开范围，不会自动换库。";
   const visibilityBadge = $("#repository-visibility");
   if (visibilityBadge) { visibilityBadge.textContent = repository.private ? "私有（隐藏）" : "公开"; visibilityBadge.dataset.visibility = visibility; }
@@ -682,7 +693,7 @@ function renderArtifacts(items) {
 
 function downloadArtifact(id) {
   const artifact = state.artifacts.find(item => String(item.id) === String(id));
-  if (!state.runId || !state.repo || !artifact?.path || !/^[0-9a-f]{40}$/i.test(artifact.head)) throw new Error("产物信息已变化，请重新打开本次构建。");
+  if (!historyMatchesInputs() || !state.runId || !artifact?.path || !/^[0-9a-f]{40}$/i.test(artifact.head)) throw new Error("仓库、分支或产物信息已变化，请重新打开本次构建。");
   const anchor = element("a");
   anchor.href = `https://github.com/${encodeURIComponent(state.repo.owner)}/${encodeURIComponent(state.repo.name)}/raw/${artifact.head}/${encodePath(artifact.path)}`;
   anchor.download = artifact.name;
@@ -1075,7 +1086,9 @@ $("#workspace-picker")?.addEventListener("change", async event => {
 
 tokenInput.addEventListener("input", () => {
   tokenDetectionSequence++; globalThis.clearTimeout?.(tokenDetectionTimer);
-  invalidateWorkspace(); buildLogs?.close(); selectedRuns.clear(); updateHistoryControls();
+  invalidateWorkspace(); buildLogs?.close();
+  state.history = []; selectedRuns.clear(); historyPage = 0; historyHasMore = false; renderHistory();
+  $("#history-message").textContent = "Token 已修改，请刷新记录。";
   detectedRepositories = []; if ($("#workspace-picker")) $("#workspace-picker").hidden = true;
   const token = tokenInput.value.trim();
   if (/^(github_pat_|gh[pousr]_)/.test(token) && token.length >= 20) tokenDetectionTimer = setTimeout(detectTokenRepository, 650);
@@ -1252,7 +1265,7 @@ $("#refresh-projects").addEventListener("click", async () => {
   $("#project-message").textContent = "正在读取 sources/ 下的项目…";
   try {
     const [, data] = await Promise.all([
-      verifyWorkspace(),
+      verifyWorkspace({ requireBuild: false }),
       IOSForgeUpload.listProjects({ api: github, base: repoBase(), branch: state.branch }),
     ]);
     if (state.closed || !historyMatchesInputs()) throw new Error("页面会话已变化，请重新读取项目。");
@@ -1267,7 +1280,7 @@ $("#delete-project").addEventListener("click", async () => {
   if (!selected) return;
   setBusy(true, "正在确认删除…");
   try {
-    await verifyWorkspace({ fresh: true });
+    await verifyWorkspace({ fresh: true, requireBuild: false });
     if (!await confirmProjectDeletion(selected)) return;
     $("#project-message").textContent = `正在删除 ${selected.path} 和 sources/Download 中的全部构建产物…`;
     const result = await IOSForgeUpload.removeProject({ api: github, base: repoBase(), branch: state.branch, project: selected.name, expectedSha: selected.sha });
@@ -1384,7 +1397,8 @@ $("#refresh-history").addEventListener("click", async () => {
   $("#history-message").textContent = "正在读取 GitHub 上的全部 Actions 记录…";
   state.history = []; selectedRuns.clear(); historyPage = 0; historyHasMore = false; renderHistory();
   try {
-    await Promise.all([verifyWorkspace(), loadHistoryPage(1)]);
+    await verifyWorkspace({ requireBuild: false });
+    await loadHistoryPage(1);
   } catch (error) { $("#history-message").textContent = error.message; }
   finally { setBusy(false); }
 });
@@ -1565,7 +1579,7 @@ $("#delete-selected-runs").addEventListener("click", async () => {
   };
   setBusy(true, "正在确认删除…");
   try {
-    await verifyWorkspace({ fresh: true });
+    await verifyWorkspace({ fresh: true, requireBuild: false });
     if (!await confirmRunDeletion(targets)) return;
     confirmed = true;
     if (archived.length) {
@@ -1605,7 +1619,7 @@ $("#delete-selected-runs").addEventListener("click", async () => {
 });
 $("#history-list").addEventListener("click", async event => {
   const button = event.target.closest("[data-run-id]");
-  if (!button || state.busy || !state.history.some(run => String(run.id) === button.dataset.runId)) return;
+  if (!button || state.busy || !historyMatchesInputs() || !state.history.some(run => String(run.id) === button.dataset.runId)) return;
   state.runId = Number(button.dataset.runId); state.artifacts = []; artifactList.hidden = true; downloadMessage.hidden = true;
   state.closed = false;
   buildLogs?.start({ base: repoBase(), repoName: `${state.repo.owner}/${state.repo.name}`, branch: state.branch, token: state.token });
@@ -1632,18 +1646,22 @@ function confirmDelete(artifact) {
 }
 artifacts.addEventListener("click", async event => {
   const button = event.target.closest("[data-delete-artifact-id]");
-  if (!button || state.busy) return;
+  if (!button || state.busy || !historyMatchesInputs()) return;
   const artifact = state.artifacts.find(item => String(item.id) === button.dataset.deleteArtifactId);
   if (!artifact) return;
+  const base = repoBase(), { branch, token } = state;
   setBusy(true, "正在管理产物…");
   try {
-    await verifyWorkspace({ fresh: true });
+    await verifyWorkspace({ fresh: true, requireBuild: false });
     if (!await confirmDelete(artifact)) return;
+    if (state.closed || !historyMatchesInputs() || repoBase() !== base || state.branch !== branch || state.token !== token || !state.artifacts.includes(artifact)) {
+      throw new Error("仓库、分支或产物信息已变化，请重新打开本次构建。");
+    }
     downloadMessage.hidden = false; downloadMessage.dataset.kind = "pending"; downloadMessage.textContent = `正在删除 ${artifact.name}…`;
-    await github(`${repoBase()}/contents/${encodePath(artifact.path)}`, {
+    await github(`${base}/contents/${encodePath(artifact.path)}`, {
       method: "DELETE",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: `Delete ${artifact.path} from iOSForge [skip ci]`, sha: artifact.sha, branch: state.branch }),
+      body: JSON.stringify({ message: `Delete ${artifact.path} from iOSForge [skip ci]`, sha: artifact.sha, branch }),
     });
     renderArtifacts(state.artifacts.filter(item => item.id !== artifact.id));
     downloadMessage.dataset.kind = "success";

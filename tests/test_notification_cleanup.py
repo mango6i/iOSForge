@@ -36,6 +36,10 @@ class Api:
         if method == 'DELETE' and path.startswith('/issues/comments/'):
             self.comments = [x for x in self.comments if x['id'] != int(path.rsplit('/', 1)[1])]
             return None
+        if method == 'POST' and path == '/issues/1/comments':
+            comment = dict(id=len(self.comments)+1, user=BOT, body=payload['body'])
+            self.comments.append(comment)
+            return copy.deepcopy(comment)
         raise AssertionError((method, path, payload))
 
 
@@ -77,8 +81,31 @@ class NotificationCleanupTests(unittest.TestCase):
     def test_closed_container_keeps_closed_without_reopened_mail(self):
         api = Api(state='closed')
         self.assertEqual(c.notification_issue(api, 'NewApp 创建成功', '@owner', 'owner'), (1, False))
-        self.assertEqual(api.issue['title'], 'NewApp 创建成功')
+        self.assertEqual(api.issue['title'], 'MyApp 创建成功')
         self.assertEqual(api.issue['state'], 'closed')
+
+    def test_rerun_posts_new_result_once_even_after_old_cleanup_checkpoint(self):
+        api = Api(body=c.NOTIFICATION_MARKER + '\n<!-- iosforge-run:55 -->\nOriginal result', state='closed')
+        run = dict(id=55, status='completed', conclusion='success', path='.github/workflows/build.yml', run_attempt=2)
+        manifests = {55: {"source": {"path": "sources/NewApp"}, "cleanup_pending": {"result": {"run_attempt": 1}}}}
+        self.assertEqual(c.notify_builds(api, 'owner/Build', c.DEFAULT_CONFIG, [run], manifests), 1)
+        self.assertEqual(api.issue['title'], 'NewApp 创建成功')
+        self.assertEqual(c.notified_attempts(api, 1), {(55, 1), (55, 2)})
+        self.assertEqual(c.notify_builds(api, 'owner/Build', c.DEFAULT_CONFIG, [run], manifests), 0)
+        self.assertEqual([call for call in api.calls if call[0] == 'PATCH'],
+                         [('PATCH', '/issues/1', {'title': 'NewApp 创建成功'})])
+
+    def test_issues_forbidden_does_not_block_cleanup(self):
+        class DisabledIssues:
+            reason = "Issues disabled"
+
+            def request(self, method, path, payload=None):
+                raise c.ApiError(403, self.reason)
+        api = DisabledIssues()
+        self.assertEqual(c.prune_build_notifications(api, 'main'), 0)
+        api.reason = "Secondary rate limit"
+        with self.assertRaisesRegex(c.ApiError, "rate limit"):
+            c.prune_build_notifications(api, 'main')
 
 
 if __name__ == '__main__':

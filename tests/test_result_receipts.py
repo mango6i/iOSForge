@@ -180,3 +180,20 @@ class ResultReceipts(unittest.TestCase):
              patch.object(c, "clean") as clean:
             c.scheduled_cleanup(object(), "owner/build", "main", "42")
         self.assertEqual([call.args[2] for call in clean.call_args_list], ["main", "feature/test"])
+
+    def test_reregister_preserves_existing_outputs_and_discards_old_checkpoint(self):
+        api = unittest.mock.Mock()
+        api.repository = "owner/Private"
+        path = ".github/iosforge-runs/8.json"
+        outputs = [{"path": "sources/Download/app.ipa", "sha": "existing"}]
+        checkpoint = {"result": {"run_attempt": 1}}
+        previous = {"run_id": 8, "repository": api.repository, "branch": "main",
+                    "source_head_sha": "a" * 40, "outputs": outputs, "cleanup_pending": checkpoint}
+        with patch.dict("os.environ", {"GITHUB_SHA": "a" * 40, "GITHUB_RUN_ATTEMPT": "2",
+                                      "IOSFORGE_SOURCE_DIRECTORY": "", "IOSFORGE_REQUEST_ID": ""}), \
+             patch.object(c, "load_json", return_value=(previous, "sha")), patch.object(c, "save_json") as save:
+            c.record_build(api, "main", "8")
+        self.assertEqual(save.call_args.args[2], path)
+        fresh = save.call_args.args[3]
+        self.assertEqual(fresh["outputs"], outputs)
+        self.assertNotIn("cleanup_pending", fresh)

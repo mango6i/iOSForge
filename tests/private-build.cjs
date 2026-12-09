@@ -82,6 +82,27 @@ async function main() {
   await verification.verifyWorkspace();
   assert(verificationCalls.some(path => path.endsWith('/build.yml')), 'Cleanup verification cannot bypass a later build workflow check');
   assert.equal(state.workspace.buildReady, true);
+  const invalidationCode = source.slice(source.indexOf('function invalidateWorkspace('), source.indexOf('const workspaceCacheMs'));
+  const viewState = { workspace: {}, runId: 42, artifacts: [{ id: 'old' }] };
+  const runMeta = {}, artifactList = {}, downloadMessage = {};
+  let listCleared = false;
+  const view = vm.createContext({ state: viewState, runMeta, artifactList, downloadMessage, $: () => ui,
+    artifacts: { replaceChildren: () => { listCleared = true; } }, setStatus() {}, resetProjects() {}, resetCleanupSettings() {} });
+  vm.runInContext(invalidationCode + 'invalidateWorkspace()', view);
+  assert.equal(viewState.runId, null);
+  assert.equal(viewState.artifacts.length, 0);
+  assert(listCleared && runMeta.hidden && artifactList.hidden && downloadMessage.hidden);
+
+  const input = { value: '1' };
+  const rules = vm.createContext({ $: () => input, cleanupUnitValue: () => 'minute' });
+  vm.runInContext(source.slice(source.indexOf('function cleanupMinutesFromControls('), source.indexOf('function cleanupUnitValue(')), rules);
+  assert.equal(rules.cleanupMinutesFromControls(), 1);
+  for (const value of ['1.5', '1e2', '', '0', '-1']) {
+    input.value = value;
+    assert.throws(() => rules.cleanupMinutesFromControls(), /整数/);
+  }
+  input.value = '525601';
+  assert.throws(() => rules.cleanupMinutesFromControls(), /365 天/);
   console.log('PASS current repository: verified public and hidden modes, changed/unknown targets and lost sessions block writes; hosting stays separate; local preferences contain no Token');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
