@@ -34,6 +34,30 @@ async function main() {
   result = await U.identifyXcode(source({ 'MainApp.xcodeproj/project.pbxproj': 'malformed {' })); assert.equal(result.bundleId, '');
   result = await U.identifyXcode(source({ 'Makefile': 'THEOS' })); assert.equal(result.project, '');
   result = await U.identifyXcode(source(base), { project: 'Missing.xcodeproj' }); assert.equal(result.project, '');
+  // Select one workspace in a large tree without walking all file paths
+  // again for each scheme or opening unrelated projects' metadata.
+  let pathReads = 0, outsideReads = 0;
+  const large = [
+    ...source({
+      'Focus/App.xcworkspace/contents.xcworkspacedata': '<Workspace/>',
+      'Focus/MainApp.xcodeproj/project.pbxproj': pbx(),
+      'Focus/MainApp.xcodeproj/xcshareddata/xcschemes/A.xcscheme': scheme(),
+    }),
+    ...Array.from({ length: 20000 }, (_, i) => ({
+      path: `Assets/Group${i % 10}/image-${i}.png`, size: 1,
+      read: async () => { outsideReads++; return enc('x'); },
+    })),
+    ...Array.from({ length: 200 }, (_, i) => ({
+      path: `Other${i}/MainApp.xcodeproj/xcshareddata/xcschemes/A.xcscheme`, size: 1,
+      read: async () => { outsideReads++; return enc('x'); },
+    })),
+  ].map(file => ({ size: file.size, read: file.read, get path() { pathReads++; return file.path; } }));
+  result = await U.identifyXcode(large, { project: 'Focus/App.xcworkspace' });
+  assert.equal(result.project, 'Focus/App.xcworkspace');
+  assert.equal(result.scheme, 'A');
+  assert.equal(result.bundleId, 'com.example.MainApp');
+  assert.equal(outsideReads, 0);
+  assert.equal(pathReads, large.length, 'Path discovery should index each input once');
   console.log('PASS local Xcode/workspace discovery, shared Scheme selection, app-target Release Bundle ID, variable resolution, Info.plist fallback, ambiguity and malformed metadata');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

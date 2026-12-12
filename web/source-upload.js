@@ -143,17 +143,26 @@
   async function identifyXcode(files, { project = "", scheme = "" } = {}) {
     const result = { project: "", scheme: "", bundleId: "", projectHint: "未找到 Xcode 工程", schemeHint: "未识别到唯一 Scheme", bundleIdHint: "包名需由 Xcode 解析" };
     const ignored = new Set([".git", ".github", ".theos", ".build", ".swiftpm", "Pods", "Carthage", "node_modules", "vendor", "build", "dist", "packages", "DerivedData", "__pycache__", "examples", "tests"]);
-    const containers = new Set();
+    const containers = new Set(), filesByPath = new Map(), schemeFiles = [];
+    const containerSuffix = /\.(xcodeproj|xcworkspace)$/;
+    const schemeSuffix = /^xcshareddata\/xcschemes\/[^/]+\.xcscheme$/;
     for (const file of files) {
-      const parts = file.path.split("/");
+      const path = file.path;
+      if (!filesByPath.has(path)) filesByPath.set(path, file);
+      const parts = path.split("/");
       for (let i = 0; i < parts.length - 1; i++) {
         if (ignored.has(parts[i]) || parts[i].startsWith(".")) break;
-        if (/\.(xcodeproj|xcworkspace)$/.test(parts[i])) { containers.add(parts.slice(0, i + 1).join("/")); break; }
+        if (!containerSuffix.test(parts[i])) continue;
+        const container = parts.slice(0, i + 1).join("/");
+        containers.add(container);
+        if (schemeSuffix.test(path.slice(container.length + 1))) schemeFiles.push({ path, container });
+        break;
       }
     }
-    const parent = path => path.includes("/") ? path.slice(0, path.lastIndexOf("/") + 1) : "";
-    const workspaces = [...containers].filter(path => path.endsWith(".xcworkspace"));
-    const candidates = [...containers].filter(path => path.endsWith(".xcworkspace") || !workspaces.some(workspace => parent(workspace) === parent(path))).sort();
+    const parent = path => path.slice(0, path.lastIndexOf("/") + 1);
+    const workspaceFolders = new Set();
+    for (const path of containers) if (path.endsWith(".xcworkspace")) workspaceFolders.add(parent(path));
+    const candidates = [...containers].filter(path => path.endsWith(".xcworkspace") || !workspaceFolders.has(parent(path))).sort();
     if (project && containers.has(project)) result.project = project;
     else if (!project && candidates.length === 1) result.project = candidates[0];
     else { if (candidates.length > 1) result.projectHint = "检测到多个工程，请指定"; return result; }
@@ -161,7 +170,7 @@
     const cache = new Map();
     const read = async path => {
       if (!cache.has(path)) {
-        const file = files.find(file => file.path === path);
+        const file = filesByPath.get(path);
         let text = "";
         if (file && fileSize(file) <= 8 * MB) { try { text = textOf(file.read ? await file.read() : file.bytes) || ""; } catch { /* Metadata preview cannot block source selection. */ } }
         cache.set(path, text);
@@ -171,17 +180,19 @@
     const xml = text => text.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
     const attr = (text, name) => xml(text.match(new RegExp(`\\b${name}\\s*=\\s*(["'])(.*?)\\1`))?.[2] || "");
     const scopes = [result.project];
-    if (result.project.endsWith(".xcworkspace")) scopes.push(...[...containers].filter(path => path.endsWith(".xcodeproj") && parent(path) === parent(result.project)));
-    const schemes = [];
-    for (const file of files) {
-      const container = scopes.find(path => { const prefix = path + "/xcshareddata/xcschemes/"; return file.path.startsWith(prefix) && /^[^/]+\.xcscheme$/.test(file.path.slice(prefix.length)); });
-      if (!container) continue;
-      const text = await read(file.path), refs = [];
+    if (result.project.endsWith(".xcworkspace")) {
+      const folder = parent(result.project);
+      for (const path of containers) if (path.endsWith(".xcodeproj") && parent(path) === folder) scopes.push(path);
+    }
+    const allowedScopes = new Set(scopes), schemes = [];
+    for (const { path, container } of schemeFiles) {
+      if (!allowedScopes.has(container)) continue;
+      const text = await read(path), refs = [];
       for (const match of text.matchAll(/<BuildActionEntry\b([^>]*)>([\s\S]*?)<\/BuildActionEntry>/g)) {
         const ref = match[2].match(/<BuildableReference\b([^>]*)\/?\s*>/);
         if (attr(match[1], "buildForArchiving") === "YES" && ref && attr(ref[1], "BuildableName").endsWith(".app")) refs.push({ id: attr(ref[1], "BlueprintIdentifier"), container: attr(ref[1], "ReferencedContainer").replace(/^container:/, "") });
       }
-      if (refs.length) schemes.push({ name: file.path.split("/").pop().slice(0, -9), refs, container });
+      if (refs.length) schemes.push({ name: path.slice(path.lastIndexOf("/") + 1, -9), refs, container });
     }
     const names = [...new Set(schemes.map(item => item.name))];
     const selected = schemes.filter(item => item.name === (scheme || (names.length === 1 ? names[0] : "")));
