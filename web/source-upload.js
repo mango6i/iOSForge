@@ -143,17 +143,26 @@
   async function identifyXcode(files, { project = "", scheme = "" } = {}) {
     const result = { project: "", scheme: "", bundleId: "", projectHint: "未找到 Xcode 工程", schemeHint: "未识别到唯一 Scheme", bundleIdHint: "包名需由 Xcode 解析" };
     const ignored = new Set([".git", ".github", ".theos", ".build", ".swiftpm", "Pods", "Carthage", "node_modules", "vendor", "build", "dist", "packages", "DerivedData", "__pycache__", "examples", "tests"]);
-    const containers = new Set();
+    const containers = new Set(), filesByPath = new Map(), schemeFiles = [];
+    const containerSuffix = /\.(xcodeproj|xcworkspace)$/;
+    const schemeSuffix = /^xcshareddata\/xcschemes\/[^/]+\.xcscheme$/;
     for (const file of files) {
-      const parts = file.path.split("/");
+      const path = file.path;
+      if (!filesByPath.has(path)) filesByPath.set(path, file);
+      const parts = path.split("/");
       for (let i = 0; i < parts.length - 1; i++) {
         if (ignored.has(parts[i]) || parts[i].startsWith(".")) break;
-        if (/\.(xcodeproj|xcworkspace)$/.test(parts[i])) { containers.add(parts.slice(0, i + 1).join("/")); break; }
+        if (!containerSuffix.test(parts[i])) continue;
+        const container = parts.slice(0, i + 1).join("/");
+        containers.add(container);
+        if (schemeSuffix.test(path.slice(container.length + 1))) schemeFiles.push({ path, container });
+        break;
       }
     }
-    const parent = path => path.includes("/") ? path.slice(0, path.lastIndexOf("/") + 1) : "";
-    const workspaces = [...containers].filter(path => path.endsWith(".xcworkspace"));
-    const candidates = [...containers].filter(path => path.endsWith(".xcworkspace") || !workspaces.some(workspace => parent(workspace) === parent(path))).sort();
+    const parent = path => path.slice(0, path.lastIndexOf("/") + 1);
+    const workspaceFolders = new Set();
+    for (const path of containers) if (path.endsWith(".xcworkspace")) workspaceFolders.add(parent(path));
+    const candidates = [...containers].filter(path => path.endsWith(".xcworkspace") || !workspaceFolders.has(parent(path))).sort();
     if (project && containers.has(project)) result.project = project;
     else if (!project && candidates.length === 1) result.project = candidates[0];
     else { if (candidates.length > 1) result.projectHint = "检测到多个工程，请指定"; return result; }
@@ -161,7 +170,7 @@
     const cache = new Map();
     const read = async path => {
       if (!cache.has(path)) {
-        const file = files.find(file => file.path === path);
+        const file = filesByPath.get(path);
         let text = "";
         if (file && fileSize(file) <= 8 * MB) { try { text = textOf(file.read ? await file.read() : file.bytes) || ""; } catch { /* Metadata preview cannot block source selection. */ } }
         cache.set(path, text);
@@ -171,17 +180,19 @@
     const xml = text => text.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
     const attr = (text, name) => xml(text.match(new RegExp(`\\b${name}\\s*=\\s*(["'])(.*?)\\1`))?.[2] || "");
     const scopes = [result.project];
-    if (result.project.endsWith(".xcworkspace")) scopes.push(...[...containers].filter(path => path.endsWith(".xcodeproj") && parent(path) === parent(result.project)));
-    const schemes = [];
-    for (const file of files) {
-      const container = scopes.find(path => { const prefix = path + "/xcshareddata/xcschemes/"; return file.path.startsWith(prefix) && /^[^/]+\.xcscheme$/.test(file.path.slice(prefix.length)); });
-      if (!container) continue;
-      const text = await read(file.path), refs = [];
+    if (result.project.endsWith(".xcworkspace")) {
+      const folder = parent(result.project);
+      for (const path of containers) if (path.endsWith(".xcodeproj") && parent(path) === folder) scopes.push(path);
+    }
+    const allowedScopes = new Set(scopes), schemes = [];
+    for (const { path, container } of schemeFiles) {
+      if (!allowedScopes.has(container)) continue;
+      const text = await read(path), refs = [];
       for (const match of text.matchAll(/<BuildActionEntry\b([^>]*)>([\s\S]*?)<\/BuildActionEntry>/g)) {
         const ref = match[2].match(/<BuildableReference\b([^>]*)\/?\s*>/);
         if (attr(match[1], "buildForArchiving") === "YES" && ref && attr(ref[1], "BuildableName").endsWith(".app")) refs.push({ id: attr(ref[1], "BlueprintIdentifier"), container: attr(ref[1], "ReferencedContainer").replace(/^container:/, "") });
       }
-      if (refs.length) schemes.push({ name: file.path.split("/").pop().slice(0, -9), refs, container });
+      if (refs.length) schemes.push({ name: path.slice(path.lastIndexOf("/") + 1, -9), refs, container });
     }
     const names = [...new Set(schemes.map(item => item.name))];
     const selected = schemes.filter(item => item.name === (scheme || (names.length === 1 ? names[0] : "")));
@@ -286,6 +297,24 @@
     const u16 = n => view.getUint16(n, true), u32 = n => view.getUint32(n, true);
     let cursor = 0, total = 0;
     const centralEnd = bytes.length, records = [];
+    // ZIP directories usually follow local header order. Batch nearby reads,
+    // without prefetching for scattered or reverse-ordered entries.
+    const windowSize = 64 * 1024;
+    let localWindow = new Uint8Array(), windowStart = 0, previousOffset = -windowSize;
+    async function readLocalHeader(offset, nameSize) {
+      const end = offset + 30 + nameSize;
+      if (end > centralStart) fail("ZIP 数据头损坏。");
+      if (offset < windowStart || end > windowStart + localWindow.length) {
+        const nearby = offset >= previousOffset && offset - previousOffset < windowSize / 2;
+        const readEnd = nearby ? Math.min(centralStart, Math.max(end, offset + windowSize)) : end;
+        localWindow = new Uint8Array(await file.slice(offset, readEnd).arrayBuffer());
+        windowStart = offset;
+      }
+      previousOffset = offset;
+      const header = localWindow.subarray(offset - windowStart, end - windowStart);
+      if (header.length !== 30 + nameSize) fail("ZIP 数据头损坏。");
+      return header;
+    }
     for (let i = 0; i < count; i++) {
       if (cursor + 46 > centralEnd || u32(cursor) !== 0x02014b50) fail("ZIP 文件目录损坏。");
       const flags = u16(cursor + 8), method = u16(cursor + 10), crc = u32(cursor + 16);
@@ -312,13 +341,12 @@
       if (size > limits.file || total > limits.total || records.length >= limits.count) fail(limitMessage);
       // Bound compressed allocation too, including malformed archives.
       if (packed > limits.file + MB || offset + 30 + packed > centralStart) fail("ZIP 文件内容不完整或单文件过大。");
-      const header = new Uint8Array(await file.slice(offset, offset + 30).arrayBuffer());
+      const header = await readLocalHeader(offset, nameSize);
       const h = new DataView(header.buffer, header.byteOffset, header.byteLength);
-      if (header.length !== 30 || h.getUint32(0, true) !== 0x04034b50 || h.getUint16(8, true) !== method || h.getUint16(6, true) !== flags) fail("ZIP 数据头损坏。");
-      const localNameSize = h.getUint16(26, true), start = offset + 30 + localNameSize + h.getUint16(28, true);
+      if (h.getUint32(0, true) !== 0x04034b50 || h.getUint16(8, true) !== method || h.getUint16(6, true) !== flags) fail("ZIP 数据头损坏。");
+      if (h.getUint16(26, true) !== nameSize || decoder.decode(header.subarray(30)) !== name) fail("ZIP 数据头文件名与目录不一致。");
+      const start = offset + 30 + nameSize + h.getUint16(28, true);
       if (start + packed > centralStart) fail("ZIP 文件内容不完整。");
-      const localName = new Uint8Array(await file.slice(offset + 30, offset + 30 + localNameSize).arrayBuffer());
-      if (decoder.decode(localName) !== name) fail("ZIP 数据头文件名与目录不一致。");
       const record = { path: name, method, crc, size, packed, start, mode: mode & 0o111 ? "100755" : "100644" };
       record.read = () => readZipEntry(file, record);
       record.chunks = () => zipChunks(file, record);
@@ -329,7 +357,7 @@
   }
   async function readZipEntry(file, record) {
       if (record.size > gitFileLimit) fail("大文件必须使用流式分块读取。");
-      const compressed = new Uint8Array(await file.slice(record.start, record.start + record.packed).arrayBuffer());
+      const compressed = record.packed ? new Uint8Array(await file.slice(record.start, record.start + record.packed).arrayBuffer()) : new Uint8Array();
       let content;
       try {
         if (record.method === 0) content = compressed;

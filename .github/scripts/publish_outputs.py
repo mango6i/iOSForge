@@ -133,25 +133,36 @@ def load_manifest(api: GitHubApi, branch: str, run_id: str, *, head: str) -> tup
 
 def publish(api: GitHubApi, branch: str, run_id: str, files: list[Path]) -> list[str]:
     destination = "sources/Download"
-    blobs = []
-    for path in files:
-        blob = api.request(
-            "POST",
-            "/git/blobs",
-            {"content": base64.b64encode(path.read_bytes()).decode("ascii"), "encoding": "base64"},
-        )
-        blobs.append((path.name, blob["sha"]))
-
+    blobs: list[tuple[str, str]] | None = None
     encoded_branch = quote(branch, safe="")
+    requires_manifest = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+
     for attempt in range(1, MAX_ATTEMPTS + 1):
         ref = api.request("GET", f"/git/ref/heads/{encoded_branch}")
         head = ref.get("object", {}).get("sha", "")
+        if not head:
+            raise RuntimeError("Unable to read the output branch head.")
+        loaded_manifest = load_manifest(api, branch, run_id, head=head)
+        if loaded_manifest is None and requires_manifest:
+            raise RuntimeError(f"Missing cleanup metadata for run {run_id}; outputs were not published.")
         commit = api.request("GET", f"/git/commits/{head}")
+        # Validate run ownership at the immutable head before transmitting large
+        # binaries. Blob objects can be reused across fast-forward retries, but
+        # cleanup metadata must be rechecked against each new head.
+        if blobs is None:
+            blobs = []
+            for path in files:
+                blob = api.request(
+                    "POST",
+                    "/git/blobs",
+                    {"content": base64.b64encode(path.read_bytes()).decode("ascii"), "encoding": "base64"},
+                )
+                blobs.append((path.name, blob["sha"]))
+
         entries = [
             {"path": f"{destination}/{name}", "mode": "100644", "type": "blob", "sha": sha}
             for name, sha in blobs
         ]
-        loaded_manifest = load_manifest(api, branch, run_id, head=head)
         if loaded_manifest:
             manifest_path, manifest = loaded_manifest
             manifest["status"] = "success"
@@ -164,8 +175,6 @@ def publish(api: GitHubApi, branch: str, run_id: str, files: list[Path]) -> list
                 "encoding": "utf-8",
             })
             entries.append({"path": manifest_path, "mode": "100644", "type": "blob", "sha": manifest_blob["sha"]})
-        elif os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-            raise RuntimeError(f"Missing cleanup metadata for run {run_id}; outputs were not published.")
         tree = api.request(
             "POST",
             "/git/trees",

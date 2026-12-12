@@ -104,7 +104,7 @@ class ResultReceipts(unittest.TestCase):
             def assert_checkpoint():
                 assert manifests[8]["cleanup_pending"]["result"]["conclusion"] == "failure"
 
-        def checkpoint(_api, _branch, _path, value, _message):
+        def checkpoint(_api, _branch, _path, value, _message, **_options):
             manifests[8] = dict(value, _path=path)
 
         api = Api()

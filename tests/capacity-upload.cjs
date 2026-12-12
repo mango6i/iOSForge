@@ -17,12 +17,29 @@ function archive(count){
  bytes.writeUInt32LE(0x06054b50,central+76);bytes.writeUInt16LE(65535,central+84);bytes.writeUInt16LE(65535,central+86);bytes.writeUInt32LE(centralBytes,central+88);bytes.writeUInt32LE(localBytes,central+92);
  return bytes;
 }
-const file=bytes=>{const b=new Blob([bytes]);return{name:'100000.zip',size:b.size,slice:(a,z)=>b.slice(a,z),arrayBuffer:()=>{throw Error('Whole ZIP read forbidden');}};};
+const file=(bytes,onSlice=()=>{})=>{const b=new Blob([bytes]);return{name:'100000.zip',size:b.size,slice:(a,z)=>{onSlice(a,z);return b.slice(a,z);},arrayBuffer:()=>{throw Error('Whole ZIP read forbidden');}};};
 async function main(){
  for(const n of [0,1,55,56,63,64,65,8193]){const bytes=randomBytes(n),h=new U.SHA256();for(let i=0;i<n;i+=17)h.update(bytes.subarray(i,i+17));assert.equal(h.hex(),createHash('sha256').update(bytes).digest('hex'));}
- const bytes=archive(100000),source=await U.readZip(file(bytes));
+ const bytes=archive(100000), localEnd=Number(bytes.readBigUInt64LE(bytes.length-50));
+ let localSlices=0, maxLocalRead=0;
+ const selected=file(bytes,(start,end)=>{if(start<localEnd){localSlices++;maxLocalRead=Math.max(maxLocalRead,end-start);}});
+ const source=await U.readZip(selected);
  assert.equal(source.files.length,100000);assert(source.files.every(f=>f.sha===emptyHash&&!f.bytes));
- console.log('PASS actual ZIP64 with exactly 100,000 source files, CRC inspection and lazy byte references');
+ assert(localSlices<200,`Expected bounded header reads, got ${localSlices}`);
+ assert(maxLocalRead<=64*1024,'Short local headers fit in one bounded window');
+ console.log(`PASS actual ZIP64 with 100,000 source files, CRC inspection, lazy byte references, and ${localSlices} local reads`);
+ // A cached window must not bypass local header/central-directory checks.
+ const malformed=archive(4), nameLength=malformed.readUInt16LE(26), second=30+nameLength;
+ malformed[second+30]=0x58;
+ await assert.rejects(U.readZip(file(malformed)),/文件名与目录不一致/);
+ const wrongLength=archive(4);
+ wrongLength.writeUInt16LE(nameLength-1,second+26);
+ await assert.rejects(U.readZip(file(wrongLength)),/文件名与目录不一致/);
+ const reversed=archive(4), centralStart=4*second, entryLength=46+nameLength;
+ const entries=Buffer.from(reversed.subarray(centralStart,centralStart+4*entryLength));
+ for(let i=0;i<4;i++)entries.copy(reversed,centralStart+i*entryLength,(3-i)*entryLength,(4-i)*entryLength);
+ const reordered=await U.readZip(file(reversed));
+ assert.deepEqual(Array.from(reordered.files,f=>f.path),Array.from(source.files.slice(0,4),f=>f.path));
  let head='original',trees=0,patches=0,total=0;const seen=new Set();
  const api=async(url,request={})=>{
   if(url.includes('/git/ref/heads/'))return{object:{sha:head}};

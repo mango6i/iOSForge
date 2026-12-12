@@ -22,12 +22,24 @@ def patched_sdk(theos_root: Path) -> tuple[str, Path]:
     return version, path
 
 
+def _check_control_line_endings(project_dir: Path) -> None:
+    # Theos gives the project-root control file priority over any layout.
+    # Custom layouts are left to Theos so we do not guess which file it uses.
+    control = project_dir / "control"
+    if not control.is_file():
+        return
+    with control.open("rb") as source:
+        if any(b"\r" in line for line in source):
+            raise BuildError(f"Theos control 文件包含 CRLF 或 CR 换行：{control}。请改用 Unix LF 换行后重新构建。")
+
+
 def _build_package(manifest: Manifest) -> Path:
     if manifest.theos_project_dir is None:
         raise BuildError("No Theos project configured")
     project_dir = manifest.theos_project_dir
     if not (project_dir / "Makefile").exists():
         raise BuildError(f"Theos Makefile not found in {project_dir}")
+    _check_control_line_endings(project_dir)
 
     theos_root = manifest.theos_root or (Path(os.environ["THEOS"]) if os.environ.get("THEOS") else None)
     if theos_root is None:

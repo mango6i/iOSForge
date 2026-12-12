@@ -86,8 +86,9 @@ def build_app(
             ],
             cwd=manifest.path.parent,
         )
-        # Verify before copying into dist, where publish_outputs discovers files.
-        if bundle_id:
-            for candidate in export_dir.glob("*.ipa"):
-                verify_ipa_bundle_id(candidate, bundle_id)
-        return [copy_exported_ipa(export_dir, output_dir)]
+        # Verify the exact bytes that will be published, before replacing an older IPA.
+        return [copy_exported_ipa(
+            export_dir,
+            output_dir,
+            verify=(lambda path: verify_ipa_bundle_id(path, bundle_id)) if bundle_id else None,
+        )]

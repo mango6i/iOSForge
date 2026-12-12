@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 import os
 import shutil
@@ -45,11 +46,29 @@ def package_ipa(app_path: Path, output_path: Path) -> Path:
     return output_path
 
 
-def copy_exported_ipa(export_dir: Path, output_dir: Path) -> Path:
-    candidates = sorted(export_dir.glob("*.ipa"))
+def copy_exported_ipa(
+    export_dir: Path,
+    output_dir: Path,
+    *,
+    verify: Callable[[Path], None] | None = None,
+) -> Path:
+    candidates = sorted(path for path in export_dir.glob("*.ipa") if path.is_file() and not path.is_symlink())
     if not candidates:
         raise FileNotFoundError(f"No .ipa found in export directory: {export_dir}")
+    if len(candidates) != 1:
+        names = ", ".join(path.name for path in candidates)
+        raise ValueError(f"Expected exactly one exported .ipa, found {len(candidates)}: {names}")
+    source = candidates[0]
     output_dir.mkdir(parents=True, exist_ok=True)
-    destination = output_dir / candidates[-1].name
-    shutil.copy2(candidates[-1], destination)
+    destination = output_dir / source.name
+    # Keep a previous IPA intact if copying or verification fails.
+    with NamedTemporaryFile(prefix=".ipa-", suffix=".tmp", dir=output_dir, delete=False) as handle:
+        temporary_path = Path(handle.name)
+    try:
+        shutil.copy2(source, temporary_path)
+        if verify is not None:
+            verify(temporary_path)
+        os.replace(temporary_path, destination)
+    finally:
+        temporary_path.unlink(missing_ok=True)
     return destination

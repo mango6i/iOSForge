@@ -315,9 +315,14 @@ def load_json(api: GitHubApi, branch: str, path: str) -> tuple[dict | None, str]
     return decode_json_file(item), str(item.get("sha", ""))
 
 
-def save_json(api: GitHubApi, branch: str, path: str, value: dict, message: str, *, preserve_build_results: bool = False) -> None:
+def save_json(
+    api: GitHubApi, branch: str, path: str, value: dict, message: str, *,
+    preserve_build_results: bool = False, expected_sha: str | None = None,
+) -> None:
     for attempt in range(1, MAX_REF_ATTEMPTS + 1):
         current, sha = load_json(api, branch, path)
+        if expected_sha is not None and sha != expected_sha:
+            raise RuntimeError("Build metadata changed before the cleanup checkpoint; cleanup will retry.")
         payload_value = value
         if preserve_build_results:
             # Routine audit writes may hold an older snapshot than a manual
@@ -339,15 +344,37 @@ def save_json(api: GitHubApi, branch: str, path: str, value: dict, message: str,
     raise RuntimeError("Unable to save cleanup metadata after repeated concurrent changes.")
 
 
+def tree_children(api: GitHubApi, sha: str) -> dict[str, dict]:
+    data = api.request("GET", f"/git/trees/{sha}")
+    if not isinstance(data, dict) or data.get("truncated") or not isinstance(data.get("tree"), list):
+        raise RuntimeError("Unable to read complete cleanup ownership directories.")
+    return {
+        entry["path"]: entry for entry in data["tree"]
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+    }
+
+
+def commit_tree_sha(api: GitHubApi, head: str) -> str:
+    commit = api.request("GET", f"/git/commits/{head}") if head else None
+    tree_sha = str(commit.get("tree", {}).get("sha") or "") if isinstance(commit, dict) else ""
+    if not tree_sha:
+        raise RuntimeError("Unable to read the build commit tree safely.")
+    return tree_sha
+
+
+def branch_head(api: GitHubApi, branch: str) -> str:
+    ref = api.request("GET", f"/git/ref/heads/{quote(branch, safe='')}")
+    head = str(ref.get("object", {}).get("sha") or "") if isinstance(ref, dict) else ""
+    if not head:
+        raise RuntimeError("Unable to read the cleanup branch head safely.")
+    return head
+
+
 def commit_source_tree(api: GitHubApi, root: str, source_path: str) -> dict | None:
     item = {"sha": root, "type": "tree"}
     for part in PurePosixPath(source_path).parts:
-        data = api.request("GET", f"/git/trees/{item['sha']}")
-        if not isinstance(data, dict) or data.get("truncated") or not isinstance(data.get("tree"), list):
-            raise RuntimeError("Unable to verify the source tree from the build commit.")
-        item = next((entry for entry in data["tree"] if isinstance(entry, dict)
-                     and entry.get("path") == part and entry.get("type") == "tree" and entry.get("sha")), None)
-        if item is None:
+        item = tree_children(api, item["sha"]).get(part)
+        if not item or item.get("type") != "tree" or not item.get("sha"):
             return None
     return item
 
@@ -355,15 +382,9 @@ def commit_source_tree(api: GitHubApi, root: str, source_path: str) -> dict | No
 def source_snapshot(api: GitHubApi, branch: str, source_path: str, *, commit_sha: str = "") -> dict | None:
     if not source_path:
         return None
-    # Contents directory listings are capped; source ownership needs only the
-    # immutable project tree SHA, not a listing of all 100,000 source files.
-    if commit_sha:
-        commit = api.request("GET", f"/git/commits/{commit_sha}")
-        item = commit_source_tree(api, commit["tree"]["sha"], source_path)
-    else:
-        _, _, entries = branch_tree(api, branch)
-        item = entries.get(source_path)
-    if not item or item.get("type") != "tree" or not item.get("sha"):
+    # Source ownership only needs the selected tree SHA, not its contents.
+    item = commit_source_tree(api, commit_tree_sha(api, commit_sha or branch_head(api, branch)), source_path)
+    if not item:
         return None
     return {"path": source_path, "sha": item["sha"]}
 
@@ -521,8 +542,8 @@ def list_manifests(api: GitHubApi, branch: str, ref: str | None = None) -> dict[
         if not name.endswith(".json") or not name[:-5].isdecimal():
             continue
         path = f"{MANIFEST_DIRECTORY}/{name}"
-        value, _ = load_json(api, ref or branch, path)
-        if not isinstance(value, dict) or value.get("run_id") != int(name[:-5]) or value.get("branch") != branch:
+        value, sha = load_json(api, ref or branch, path)
+        if not sha or not isinstance(value, dict) or value.get("run_id") != int(name[:-5]) or value.get("branch") != branch:
             continue
         repository = getattr(api, "repository", "")
         if value.get("repository") is not None and not isinstance(value["repository"], str):
@@ -538,6 +559,7 @@ def list_manifests(api: GitHubApi, branch: str, ref: str | None = None) -> dict[
                 continue
             value["repository"] = repository
         value["_path"] = path
+        value["_sha"] = sha
         manifests[int(name[:-5])] = value
     return manifests
 
@@ -887,34 +909,18 @@ def prune_build_notifications(api: GitHubApi, branch: str, run_ids: set[int] | N
 
 
 def branch_tree(api: GitHubApi, branch: str) -> tuple[str, str, dict[str, dict]]:
-    ref = api.request("GET", f"/git/ref/heads/{quote(branch, safe='')}")
-    head = str(ref.get("object", {}).get("sha", "")) if isinstance(ref, dict) else ""
-    commit = api.request("GET", f"/git/commits/{head}") if head else None
-    tree_sha = str(commit.get("tree", {}).get("sha", "")) if isinstance(commit, dict) else ""
-    tree = api.request("GET", f"/git/trees/{tree_sha}?recursive=1") if tree_sha else None
-    if not head or not tree_sha or not isinstance(tree, dict):
-        raise RuntimeError("Unable to read the complete branch tree safely.")
-    if tree.get("truncated"):
-        def read(sha: str, prefix: str = "", recursive: bool = False) -> list[dict]:
-            value = api.request("GET", f"/git/trees/{sha}" + ("?recursive=1" if recursive else ""))
-            if not isinstance(value, dict) or value.get("truncated") or not isinstance(value.get("tree"), list):
-                raise RuntimeError("Unable to read complete cleanup ownership directories.")
-            return [dict(item, path=prefix + item["path"]) for item in value["tree"] if isinstance(item, dict) and isinstance(item.get("path"), str)]
-
-        nodes = read(tree_sha)
-        for folder in list(nodes):
-            if folder.get("type") != "tree":
-                continue
-            if folder["path"] == ".github":
-                nodes += read(folder["sha"], ".github/", True)
-            elif folder["path"] == "sources":
-                sources = read(folder["sha"], "sources/")
-                nodes += sources
-                for item in sources:
-                    if item.get("path") == "sources/Download" and item.get("type") == "tree":
-                        nodes += read(item["sha"], "sources/Download/", True)
-        tree = {"tree": nodes}
-    entries = {str(item.get("path")): item for item in tree.get("tree", []) if isinstance(item, dict) and item.get("path")}
+    head = branch_head(api, branch)
+    tree_sha = commit_tree_sha(api, head)
+    entries = dict(tree_children(api, tree_sha))
+    # GitHub caps recursive Git tree responses. Cleanup needs top-level source
+    # ownership, the direct Download entries, and registered build manifests.
+    # Never load source files or unrelated .github descendants to get them.
+    for path in (".github", ".github/iosforge-runs", "sources", "sources/Download"):
+        folder = entries.get(path)
+        if folder and folder.get("type") == "tree" and folder.get("sha"):
+            for name, item in tree_children(api, folder["sha"]).items():
+                child = f"{path}/{name}"
+                entries[child] = dict(item, path=child)
     return head, tree_sha, entries
 
 
@@ -933,7 +939,13 @@ def cleanup_tree(
     head, tree_sha, current = branch_tree(api, branch)
     # Protect ownership recorded by newly started builds using the same immutable
     # commit as the tree; a later branch change makes the non-force update fail.
-    manifests = list_manifests(api, branch, ref=head)
+    current_manifests = list_manifests(api, branch, ref=head)
+    for run_id in expired_ids & current_manifests.keys():
+        candidate = {key: value for key, value in manifests.get(run_id, {}).items() if key != "_sha"}
+        latest = {key: value for key, value in current_manifests[run_id].items() if key != "_sha"}
+        if candidate != latest:
+            raise RuntimeError(f"Build metadata changed after checkpointing run {run_id}; no cleanup commit was applied.")
+    manifests = current_manifests
     candidates = [manifest for run_id, manifest in manifests.items() if run_id in expired_ids]
     if not candidates:
         return 0, []
@@ -1108,7 +1120,8 @@ def clean_registered(api: GitHubApi, repository: str, branch: str, current_run_i
                 manifest["cleanup_pending"] = pending
                 save_json(api, branch, manifest["_path"],
                           {key: value for key, value in manifest.items() if not key.startswith("_")},
-                          f"Checkpoint cleanup for iOSForge run {run_id} [skip ci]")
+                          f"Checkpoint cleanup for iOSForge run {run_id} [skip ci]",
+                          expected_sha=manifest.get("_sha"))
             if current:
                 current = api.request("GET", endpoint, allow_404=True)
                 if current is not None and not matches_snapshot(current):
