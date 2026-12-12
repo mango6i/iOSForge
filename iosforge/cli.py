@@ -85,6 +85,6 @@ def main(argv: list[str] | None = None) -> int:
             for path in build_app(manifest, args.output_dir, export_options, unsigned=args.unsigned, bundle_id=args.bundle_id):
                 print(f"Created {path}")
         return 0
-    except (ManifestError, BuildError, ValueError, FileNotFoundError) as exc:
+    except (ManifestError, BuildError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

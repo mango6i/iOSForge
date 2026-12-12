@@ -297,6 +297,24 @@
     const u16 = n => view.getUint16(n, true), u32 = n => view.getUint32(n, true);
     let cursor = 0, total = 0;
     const centralEnd = bytes.length, records = [];
+    // ZIP directories usually follow local header order. Batch nearby reads,
+    // without prefetching for scattered or reverse-ordered entries.
+    const windowSize = 64 * 1024;
+    let localWindow = new Uint8Array(), windowStart = 0, previousOffset = -windowSize;
+    async function readLocalHeader(offset, nameSize) {
+      const end = offset + 30 + nameSize;
+      if (end > centralStart) fail("ZIP 数据头损坏。");
+      if (offset < windowStart || end > windowStart + localWindow.length) {
+        const nearby = offset >= previousOffset && offset - previousOffset < windowSize / 2;
+        const readEnd = nearby ? Math.min(centralStart, Math.max(end, offset + windowSize)) : end;
+        localWindow = new Uint8Array(await file.slice(offset, readEnd).arrayBuffer());
+        windowStart = offset;
+      }
+      previousOffset = offset;
+      const header = localWindow.subarray(offset - windowStart, end - windowStart);
+      if (header.length !== 30 + nameSize) fail("ZIP 数据头损坏。");
+      return header;
+    }
     for (let i = 0; i < count; i++) {
       if (cursor + 46 > centralEnd || u32(cursor) !== 0x02014b50) fail("ZIP 文件目录损坏。");
       const flags = u16(cursor + 8), method = u16(cursor + 10), crc = u32(cursor + 16);
@@ -323,13 +341,12 @@
       if (size > limits.file || total > limits.total || records.length >= limits.count) fail(limitMessage);
       // Bound compressed allocation too, including malformed archives.
       if (packed > limits.file + MB || offset + 30 + packed > centralStart) fail("ZIP 文件内容不完整或单文件过大。");
-      const header = new Uint8Array(await file.slice(offset, offset + 30).arrayBuffer());
+      const header = await readLocalHeader(offset, nameSize);
       const h = new DataView(header.buffer, header.byteOffset, header.byteLength);
-      if (header.length !== 30 || h.getUint32(0, true) !== 0x04034b50 || h.getUint16(8, true) !== method || h.getUint16(6, true) !== flags) fail("ZIP 数据头损坏。");
-      const localNameSize = h.getUint16(26, true), start = offset + 30 + localNameSize + h.getUint16(28, true);
+      if (h.getUint32(0, true) !== 0x04034b50 || h.getUint16(8, true) !== method || h.getUint16(6, true) !== flags) fail("ZIP 数据头损坏。");
+      if (h.getUint16(26, true) !== nameSize || decoder.decode(header.subarray(30)) !== name) fail("ZIP 数据头文件名与目录不一致。");
+      const start = offset + 30 + nameSize + h.getUint16(28, true);
       if (start + packed > centralStart) fail("ZIP 文件内容不完整。");
-      const localName = new Uint8Array(await file.slice(offset + 30, offset + 30 + localNameSize).arrayBuffer());
-      if (decoder.decode(localName) !== name) fail("ZIP 数据头文件名与目录不一致。");
       const record = { path: name, method, crc, size, packed, start, mode: mode & 0o111 ? "100755" : "100644" };
       record.read = () => readZipEntry(file, record);
       record.chunks = () => zipChunks(file, record);
@@ -340,7 +357,7 @@
   }
   async function readZipEntry(file, record) {
       if (record.size > gitFileLimit) fail("大文件必须使用流式分块读取。");
-      const compressed = new Uint8Array(await file.slice(record.start, record.start + record.packed).arrayBuffer());
+      const compressed = record.packed ? new Uint8Array(await file.slice(record.start, record.start + record.packed).arrayBuffer()) : new Uint8Array();
       let content;
       try {
         if (record.method === 0) content = compressed;

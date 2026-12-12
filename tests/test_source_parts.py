@@ -67,7 +67,7 @@ class SourcePartsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parts.restore_project(self.project)
 
-    def test_cleanup_handles_truncated_100k_source_tree(self):
+    def test_cleanup_source_snapshot_never_recurses_through_100k_files(self):
         spec = importlib.util.spec_from_file_location("large_cleanup", Path(__file__).parents[1] / ".github/scripts/cleanup.py")
         cleanup = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cleanup)
@@ -78,12 +78,11 @@ class SourcePartsTests(unittest.TestCase):
                 return {
                     "/git/ref/heads/main": {"object": {"sha": "head"}},
                     "/git/commits/head": {"tree": {"sha": "root"}},
-                    "/git/trees/root?recursive=1": {"truncated": True, "tree": []},
                     "/git/trees/root": {"tree": [{"path": "sources", "type": "tree", "sha": "sources"}]},
                     "/git/trees/sources": {"tree": [{"path": "P", "type": "tree", "sha": "owned"}]},
                 }[path]
         self.assertEqual(cleanup.source_snapshot(Api(), "main", "sources/P"), {"path": "sources/P", "sha": "owned"})
-        self.assertEqual(len(calls), 5, "Cleanup never walks 100k project files to delete its owned directory")
+        self.assertEqual(calls, ["/git/ref/heads/main", "/git/commits/head", "/git/trees/root", "/git/trees/sources"])
         calls.clear()
         self.assertEqual(cleanup.source_snapshot(Api(), "main", "sources/P", commit_sha="head"), {"path": "sources/P", "sha": "owned"})
         self.assertEqual(calls, ["/git/commits/head", "/git/trees/root", "/git/trees/sources"])
