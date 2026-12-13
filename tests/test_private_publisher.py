@@ -8,6 +8,7 @@ from pathlib import Path
 import unittest
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from iosforge.cli import report_outputs
 
 spec = importlib.util.spec_from_file_location('private_publisher', Path(__file__).resolve().parents[1] / '.github/scripts/publish_outputs.py')
 publisher = importlib.util.module_from_spec(spec)
@@ -18,6 +19,45 @@ cleanup_spec.loader.exec_module(cleanup)
 
 
 class PrivatePublisherTests(unittest.TestCase):
+    def test_publish_only_current_command_outputs(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / "dist"
+            out.mkdir()
+            env_file = root / "job.env"
+            for name in ("旧.deb", "旧.dylib", "旧.ipa", "新 插件.deb", "新.dylib", "新.ipa"):
+                (out / name).write_bytes(b"fixture")
+            for kind, products in (("deb", ["新 插件.deb"]), ("dylib", ["新.dylib"]),
+                                   ("ipa", ["新.ipa"]), ("auto", ["新 插件.deb", "新.dylib"])):
+                job = "build-ipa" if kind == "ipa" else "build-plugin"
+                with self.subTest(kind=kind), patch.dict(os.environ, {
+                    "GITHUB_JOB": job, "GITHUB_ENV": str(env_file), "IOSFORGE_BUILD_TYPE": kind,
+                }):
+                    paths = [out / name for name in products]
+                    report_outputs(paths, out)
+                    entry = env_file.read_text(encoding="utf-8").splitlines()[-1]
+                    key, value = entry.split("=", 1)
+                    self.assertEqual(key, "IOSFORGE_OUTPUT_FILES")
+                    os.environ[key] = value
+                    self.assertEqual(publisher.collect_outputs(out), paths)
+
+    def test_missing_or_invalid_file_list_never_falls_back_to_old_outputs(self):
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {"IOSFORGE_BUILD_TYPE": "deb"}):
+            out = Path(folder)
+            (out / "Old.deb").write_bytes(b"fixture")
+            (out / "Other.ipa").write_bytes(b"fixture")
+            os.environ.pop("IOSFORGE_OUTPUT_FILES", None)
+            with self.assertRaisesRegex(RuntimeError, "IOSFORGE_OUTPUT_FILES"):
+                publisher.collect_outputs(out)
+            for names in ([], {}, [None], ["missing.deb"], ["Other.ipa"], ["../Old.deb"], ["Old.deb", "Old.deb"]):
+                with self.subTest(names=names), self.assertRaises(RuntimeError):
+                    os.environ["IOSFORGE_OUTPUT_FILES"] = json.dumps(names)
+                    publisher.collect_outputs(out)
+            os.environ["IOSFORGE_OUTPUT_FILES"] = '["Old.deb"]'
+            with patch.object(Path, "is_symlink", side_effect=[False, True]):
+                with self.assertRaisesRegex(RuntimeError, "invalid build output"):
+                    publisher.collect_outputs(out)
+
     def test_publisher_merges_parallel_jobs_after_branch_update(self):
         manifest = {"run_id": 11, "branch": "main", "repository": "owner/build", "outputs": []}
         written = []
@@ -74,7 +114,8 @@ class PrivatePublisherTests(unittest.TestCase):
 
         env = {"IOSFORGE_REPOSITORY": "owner/build", "IOSFORGE_BRANCH": "topic/build",
                "IOSFORGE_RUN_ID": "11", "GITHUB_TOKEN": "fixture-only-token",
-               "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1"}
+               "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1",
+               "IOSFORGE_BUILD_TYPE": "ipa", "IOSFORGE_OUTPUT_FILES": '["App.ipa"]'}
         with TemporaryDirectory() as directory:
             (Path(directory) / "App.ipa").write_bytes(b"fixture")
             for manifest, error in (

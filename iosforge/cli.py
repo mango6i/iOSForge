@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 from pathlib import Path
 import sys
 
@@ -48,6 +50,18 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
+def report_outputs(paths: list[Path], output_dir: Path) -> None:
+    """Pass only this command's products to the publish step in the same job."""
+    if os.environ.get("GITHUB_JOB") in {"build-plugin", "build-ipa"} and os.environ.get("GITHUB_ENV"):
+        if not paths or any(path.parent.resolve() != output_dir.resolve() for path in paths):
+            raise BuildError("本次构建没有生成有效的输出文件。")
+        names = json.dumps([path.name for path in paths], ensure_ascii=True)
+        with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
+            env.write(f"IOSFORGE_OUTPUT_FILES={names}\n")
+    for path in paths:
+        print(f"Created {path}")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
@@ -71,19 +85,19 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if args.command == "validate":
             print(f"OK: {manifest.name} targets iOS {manifest.minimum_ios}")
+            return 0
         elif args.command in {"build-dylib", "build-plugin"}:
-            for path in build_plugin(manifest, args.output_dir):
-                print(f"Created {path}")
+            outputs = build_plugin(manifest, args.output_dir)
         elif args.command == "build-deb":
-            for path in build_deb(manifest, args.output_dir):
-                print(f"Created {path}")
+            outputs = build_deb(manifest, args.output_dir)
         elif args.command == "build-tweak":
-            for path in build_all(manifest, args.output_dir):
-                print(f"Created {path}")
+            outputs = build_all(manifest, args.output_dir)
         elif args.command == "build-app":
             export_options = args.export_options.resolve() if args.export_options else None
-            for path in build_app(manifest, args.output_dir, export_options, unsigned=args.unsigned, bundle_id=args.bundle_id):
-                print(f"Created {path}")
+            outputs = build_app(manifest, args.output_dir, export_options, unsigned=args.unsigned, bundle_id=args.bundle_id)
+        else:
+            raise BuildError(f"Unknown command: {args.command}")
+        report_outputs(outputs, args.output_dir)
         return 0
     except (ManifestError, BuildError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)

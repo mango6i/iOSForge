@@ -85,17 +85,25 @@ class BuildPackagingTests(unittest.TestCase):
         (self.root / "ExportOptions.plist").touch()
         commands = self.root / "bin"
         commands.mkdir()
-        xcodebuild = commands / "xcodebuild"
-        xcodebuild.write_text(
-            '#!/bin/sh\nset -eu\n'
-            'if [ "$1" = "-exportArchive" ]; then\n'
-            '  while [ "$1" != "-exportPath" ]; do shift; done\n'
-            '  mkdir -p "$2"\n'
-            '  printf new > "$2/App.ipa"\n'
-            '  printf other > "$2/Other.ipa"\n'
-            'fi\n',
-            encoding="utf-8",
-        )
+        if os.name == "nt":
+            xcodebuild = commands / "xcodebuild.cmd"
+            xcodebuild.write_text(
+                '@echo off\nif not "%~1"=="-exportArchive" exit /b 0\n'
+                'mkdir "%~7"\necho new>"%~7\\App.ipa"\necho other>"%~7\\Other.ipa"\n',
+                encoding="utf-8",
+            )
+        else:
+            xcodebuild = commands / "xcodebuild"
+            xcodebuild.write_text(
+                '#!/bin/sh\nset -eu\n'
+                'if [ "$1" = "-exportArchive" ]; then\n'
+                '  while [ "$1" != "-exportPath" ]; do shift; done\n'
+                '  mkdir -p "$2"\n'
+                '  printf new > "$2/App.ipa"\n'
+                '  printf other > "$2/Other.ipa"\n'
+                'fi\n',
+                encoding="utf-8",
+            )
         xcodebuild.chmod(0o755)
         self.env["PATH"] = str(commands) + os.pathsep + self.env["PATH"]
         self.output.mkdir()

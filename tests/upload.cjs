@@ -18,7 +18,7 @@ function mock({ tree = [], moved = false, uncertain = false, denied = false, tru
     if (path.includes('/git/ref/heads/')) { reads++; return { object: { sha: moved && reads > 1 ? 'someone-else' : head } }; }
     if (path.endsWith('/git/commits/original') || path.endsWith('/git/commits/someone-else')) return { tree: { sha: path.endsWith('/original') ? 'base-tree' : 'latest-tree' } };
     if (path.includes('?recursive=1')) return { tree, truncated };
-    if (path.endsWith('/git/blobs')) return { sha: 'blob-' + ++writes };
+    if (path.endsWith('/git/blobs')) return { sha: hash(Buffer.from(body.content, body.encoding === 'base64' ? 'base64' : 'utf8')) };
     if (path.endsWith('/git/trees')) return { sha: 'tree-' + ++writes };
     if (path.endsWith('/git/commits')) return { sha: 'new-commit' };
     if (options.method === 'PATCH') { if (!denied) head = body.sha; if (uncertain || denied) throw new Error('network or protection'); return { object: { sha: head } }; }
@@ -107,6 +107,42 @@ async function main() {
     return commitStop.api(path, request);
   } }), /Failed to fetch/);
   assert.equal(commitCalls, 1, 'Commit creation is never automatically retried');
+  const checked = mock(), checkedOptions = { ...options, base: '/repos/network/verified', repositoryId: 3 };
+  let attempts = 0;
+  const checkedApi = async (path, request) => {
+    if (path.endsWith('/git/blobs') && ++attempts === 1) return { sha: 'a'.repeat(40) };
+    return checked.api(path, request);
+  };
+  await assert.rejects(U.publish({ ...checkedOptions, api: checkedApi }), /摘要不一致/);
+  assert(!checked.calls.some(c => c.method === 'PATCH'));
+  await U.publish({ ...checkedOptions, api: checkedApi });
+  assert.equal(attempts, 2, 'Bad object IDs are never cached');
+  const resumed = mock();
+  await U.publish({ ...checkedOptions, api: resumed.api });
+  assert(!resumed.calls.some(c => c.path.endsWith('/git/blobs')), 'Verified blobs survive a same-session retry');
+  const recreated = mock();
+  await U.publish({ ...checkedOptions, api: recreated.api, repositoryId: 4 });
+  assert(recreated.calls.some(c => c.path.endsWith('/git/blobs')), 'A new repository with a reused name needs its own blobs');
+  for (const delay of [5000, 60000]) {
+    const limited = mock(), times = [];
+    const task = U.publish({ ...options, base: '/repos/limited/' + delay, api: async (path, request) => {
+      if (path.endsWith('/git/blobs')) {
+        times.push(clock);
+        if (times.length === 1) throw Object.assign(Error('retry later'), { status: 429, transient: true, retryAfter: delay });
+      }
+      return limited.api(path, request);
+    } });
+    if (delay === 5000) {
+      await task;
+      assert.equal(times.length, 2);
+      assert(times[1] - times[0] >= delay);
+    } else {
+      await assert.rejects(task, /retry later/);
+      assert.equal(times.length, 1);
+      assert(!limited.calls.some(c => c.method === 'PATCH'));
+    }
+  }
+  console.log('PASS blob digest verification, repository-scoped reuse and bounded rate-limit backoff');
   console.log('PASS finite safe-object network retry, hard stop after three attempts, no partial branch update, no commit retry');
   console.log('PASS atomic GitHub upload: existing-tree preservation, scoped paths, no force, no deletion, unchanged detection, unrelated-update rebase, uncertain-result reconciliation, BOM integrity');
 }

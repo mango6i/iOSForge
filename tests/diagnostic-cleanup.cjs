@@ -1,6 +1,27 @@
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const app = fs.readFileSync(require('node:path').join(__dirname, '../web/app.js'), 'utf8');
 const source = app.slice(app.indexOf('async function removeRunDiagnostics('), app.indexOf('$("#delete-selected-runs").addEventListener'));
+async function checkSavedAttempt() {
+  const base = '/repos/owner/Private', branch = 'main';
+  const target = { id: 9, repository: 'owner/Private', head_branch: branch, archived: true, path: '.github/workflows/build.yml',
+    status: 'completed', event: 'workflow_dispatch', run_attempt: 1, head_sha: 'a'.repeat(40), conclusion: 'failure' };
+  let writes = 0, reads = 0;
+  const c = vm.createContext({ state: { branch }, historyMatchesInputs: () => true, repoBase: () => base,
+    decodeGitHubText: text => text, utf8Base64: text => text,
+    github: async (url, options) => {
+      if (!options) {
+        const record = { ...target, run_attempt: ++reads };
+        return { sha: String(reads), content: JSON.stringify({ version: 1, entries: [], build_results: [record] }) };
+      }
+      writes++;
+      throw Object.assign(Error('new attempt'), { status: 409 });
+    },
+  });
+  vm.runInContext(source, c);
+  await assert.rejects(c.removeSavedBuildResults([target], base, branch, 'owner/private'), /已变化/);
+  assert.equal(reads, 2);
+  assert.equal(writes, 1, 'A rerun that arrived after confirmation must survive the retry');
+}
 async function check(options = {}) {
   const state = { token: 'test-token', closed: false, branch: 'main', repo: { owner: 'owner', name: 'Private' } };
   let manifest = { run_id: 9, branch: 'main', repository: 'owner/Private', source: { path: 'sources/工程', sha: 'a'.repeat(40) }, outputs: [{ path: 'keep.deb' }], diagnostics: { jobs: [{ text: 'make: *** Stop' }] }, ...options.manifest };
@@ -24,6 +45,7 @@ async function check(options = {}) {
   return { writes, reads, error };
 }
 (async () => {
+  await checkSavedAttempt();
   const normal = await check(); assert.equal(normal.writes.length, 1); assert(!normal.error);
   assert.equal(normal.writes[0].source.path, 'sources/工程'); assert.equal(normal.writes[0].outputs[0].path, 'keep.deb'); assert(!('diagnostics' in normal.writes[0]));
   const retry = await check({ conflict: true }); assert.equal(retry.writes[0].outputs.length, 2);

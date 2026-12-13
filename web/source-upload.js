@@ -410,7 +410,7 @@
     return [...new Uint8Array(await crypto.subtle.digest("SHA-1", data))].map(n => n.toString(16).padStart(2, "0")).join("");
   }
   const writeTimes = [];
-  const preparedBlobs = new Map();
+  const preparedBlobs = new Set();
   async function paceWrites(progress) {
     for (;;) {
       const now = Date.now();
@@ -473,7 +473,7 @@
     for(const name of names){const parts=name.split("/");while(parts.pop(),parts.length)if(names.has(parts.join("/")))fail("大文件清单包含文件/目录冲突。");}
     return {large:records,binary};
   }
-  async function publish({ api, base, branch, name, files, replace = false, progress = () => {} }) {
+  async function publish({ api, base, branch, name, files, repositoryId, replace = false, progress = () => {} }) {
     const target = destination(name);
     if (!files.length) fail("请先选择源码。");
     const refPath = `${base}/git/ref/heads/${encodeURIComponent(branch)}`;
@@ -549,19 +549,29 @@
         try {
           return await api(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
         } catch (error) {
-          const transient = error.network || error.name === "TypeError" || [502, 503, 504].includes(error.status);
+          const transient = error.network || error.transient || error.name === "TypeError" || [408, 500, 502, 503, 504].includes(error.status);
           // Content-addressed blobs/trees can safely be prepared again. Neither
           // creates a build nor changes the branch; commits/ref/dispatch cannot
           // use this retry path.
-          if (!safeObject || !transient || attempt >= 2) throw error;
-          progress(Math.round(done / totalBytes * 85), `文件准备网络中断，正在重试 ${attempt + 1} / 2；尚未更新分支或启动编译。`);
-          await new Promise(resolve => setTimeout(resolve, 1500 * (attempt + 1)));
+          if (!safeObject || !transient || attempt >= 2 || error.retryAfter > 30000) throw error;
+          const delay = Math.max(error.retryAfter || 0, 1500 * (attempt + 1));
+          progress(Math.round(done / totalBytes * 85), `文件准备暂时中断，${Math.ceil(delay / 1000)} 秒后重试（${attempt + 1} / 2）。`);
+          await new Promise(resolve => setTimeout(resolve, delay));
         }
       }
     };
     let baseTree = commit.tree.sha, batch = [], size = 0, done = 0, index = 0;
     const preparedEntries = [], stagedPaths = new Map();
     const totalBytes = Math.max(1, changes.reduce((n, file) => n + fileSize(file), 0));
+    async function prepareBlob(bytes, digest) {
+      // Reuse verified object IDs only within the same repository and page session.
+      const cacheKey = `${base}:${repositoryId ?? ""}:${digest}`;
+      if (preparedBlobs.has(cacheKey)) return digest;
+      const blob = await post("/git/blobs", { content: base64(bytes), encoding: "base64" });
+      if (blob?.sha !== digest) fail("GitHub 返回的文件摘要不一致，已停止提交。请重新上传。");
+      preparedBlobs.add(cacheKey);
+      return digest;
+    }
     async function flush() { if (batch.length) { baseTree = (await post("/git/trees", { base_tree: baseTree, tree: batch })).sha; batch = []; size = 0; } }
     async function stage(entry, digest) {
       const prepared={...entry,content:undefined,sha:entry.sha === null ? null : entry.sha || digest};
@@ -579,9 +589,9 @@
       if(file.large){
         const record={path:file.relative,mode:file.mode,size:fileSize(file),sha256:file.sha256,parts:[]}, full=new SHA256();let buffer=new Uint8Array(partSize),used=0,read=0;
         async function uploadPart(){
-          if(!used)return;const bytes=buffer.subarray(0,used), sha256=new SHA256().update(bytes).hex(), digest=await blobHash(bytes), cacheKey=`${base}:${digest}`;
-          let sha=preparedBlobs.get(cacheKey);if(!sha){sha=(await post("/git/blobs",{content:base64(bytes),encoding:"base64"})).sha;preparedBlobs.set(cacheKey,sha);}
-          if(sha!==digest)fail("GitHub 返回的大文件分块摘要不一致。");
+          if (!used) return;
+          const bytes = buffer.subarray(0, used), sha256 = new SHA256().update(bytes).hex();
+          const sha = await prepareBlob(bytes, await blobHash(bytes));
           const path=`${partsDirectory}/${file.sha256}/part-${String(record.parts.length).padStart(4,"0")}.bin`;
           record.parts.push({path,sha,sha256,size:used});intended.push({path:`${target}/${path}`,mode:"100644",sha});await stage({path:`${target}/${path}`,mode:"100644",type:"blob",sha});
           done+=used;progress(Math.round(done/totalBytes*85),`正在上传大文件 ${file.relative}：${Math.ceil(read/MB)} / ${Math.ceil(fileSize(file)/MB)} MB；分块将在构建时自动还原。`);used=0;
@@ -604,12 +614,7 @@
         entry.content=binaryPrefix+base64(content.bytes);entryDigest=await blobHash(encoder.encode(entry.content));
         nextBinary.set(file.relative,{path:file.relative,size:content.bytes.length,mode:file.mode,sha:file.sha||await blobHash(content.bytes),sha256:new SHA256().update(content.bytes).hex(),stored_sha:entryDigest});manifestChanged=true;
       } else if (content.text === null || content.bytes.length > 2 * MB) {
-        const key = `${base}:${file.sha || await blobHash(content.bytes)}`;
-        entry.sha = preparedBlobs.get(key);
-        if (!entry.sha) {
-          entry.sha = (await post("/git/blobs", { content: base64(content.bytes), encoding: "base64" })).sha;
-          preparedBlobs.set(key, entry.sha);
-        }
+        entry.sha = await prepareBlob(content.bytes, entryDigest);
       } else entry.content = content.text;
       // Keep only object IDs for rebasing, not another copy of the source bytes.
       await stage(entry, entryDigest);
@@ -660,7 +665,10 @@
           // A definite fast-forward rejection means this update was not applied.
           // Recheck affected files before preparing a new parent; never force.
           if ([409, 422].includes(error.status) && latest !== parent) continue;
-          if (latest === parent) throw error;
+          if (latest === parent) {
+            if (error.uncertain || error.network || error.name === "TypeError") uncertain();
+            throw error;
+          }
           let comparison;
           try { comparison = await api(`${base}/compare/${created.sha}...${latest}`); } catch { uncertain(); }
           if (!["ahead", "identical"].includes(comparison.status)) uncertain();

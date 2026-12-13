@@ -203,47 +203,62 @@ async function githubOnce(path, options = {}) {
       || repositoryId !== repository.id) throw new Error("仓库、公开范围或写入权限已变化，已停止操作。请重新检查并确认当前目标，不会自动改用其他仓库。");
     if (state.closed || state.token !== token || state.branch !== branch || `${state.repo?.owner}/${state.repo?.name}` !== expected) throw new Error("页面会话或仓库发生变化，已停止写入，请重新检查。");
   }
+  const readOnly = !options.method || options.method.toUpperCase() === "GET";
+  const timeout = readOnly ? 10000 : path.endsWith("/dispatches") ? 30000 : 0;
+  const signal = options.signal || (timeout ? globalThis.AbortSignal?.timeout?.(timeout) : undefined);
   let response;
-  const readSignal = (!options.method || options.method.toUpperCase() === "GET") && !options.signal ? globalThis.AbortSignal?.timeout?.(10000) : null;
-  try { response = await fetch(`https://api.github.com${path}`, {
-    ...options,
-    ...(readSignal ? { signal: readSignal } : {}),
-    cache: "no-store",
-    headers: {
-      Accept: "application/vnd.github+json",
-      Authorization: `Bearer ${state.token}`,
-      "X-GitHub-Api-Version": "2022-11-28",
-      ...(options.headers || {}),
-    },
-  }); } catch (cause) {
-    const error = new Error("与 GitHub 的网络连接中断或被拦截，请检查网络／代理后重试；这不是源码编译错误。原始提示：" + (cause.message || "Failed to fetch"));
+  try {
+    response = await fetch(`https://api.github.com${path}`, {
+      ...options, signal, cache: "no-store",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${state.token}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+        ...(options.headers || {}),
+      },
+    });
+    if (response.ok) return response.status === 204 ? null : await response.json();
+  } catch (cause) {
+    const error = new Error(response
+      ? "GitHub 的响应未能完整读取，请检查网络后核对结果。"
+      : "与 GitHub 的网络连接中断或被拦截，请检查网络／代理后重试。");
     error.network = true;
     error.timeout = ["TimeoutError", "AbortError"].includes(cause.name);
+    error.uncertain = !readOnly;
     throw error;
   }
-  if (!response.ok) {
-    const messages = {
-      401: "访问令牌无效或已过期，请检查 GitHub Token。",
-      403: "GitHub 拒绝了请求。请检查令牌的 Actions 读写权限、上传所需的 Contents 读写权限，以及 API 额度。",
-      404: "找不到仓库或编译流程，请检查仓库名称、build.yml 和令牌的仓库授权。",
-      422: "GitHub 未接受请求，请检查分支、文件冲突、分支保护和工作流参数。",
-      429: "请求过于频繁，请稍后再试。",
-    };
-    const error = new Error(messages[response.status] || `GitHub 请求失败（${response.status}），请稍后重试。`);
-    error.status = response.status;
-    throw error;
-  }
-  return response.status === 204 ? null : response.json();
+  const messages = {
+    401: "访问令牌无效或已过期，请检查 GitHub Token。",
+    403: "GitHub 拒绝了请求。请检查令牌的 Actions 读写权限、上传所需的 Contents 读写权限，以及 API 额度。",
+    404: "找不到仓库或编译流程，请检查仓库名称、build.yml 和令牌的仓库授权。",
+    422: "GitHub 未接受请求，请检查分支、文件冲突、分支保护和工作流参数。",
+    429: "请求过于频繁，请稍后再试。",
+  };
+  const status = response.status;
+  const retryAfter = response.headers?.get("retry-after")?.trim();
+  const delay = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
+  const limited = [403, 429].includes(status) && Number.isFinite(delay);
+  const message = limited ? `GitHub 暂时限制请求，请在 ${Math.max(1, Math.ceil(delay / 1000))} 秒后重试。` : messages[status];
+  const error = new Error(message || `GitHub 请求失败（${status}），请稍后重试。`);
+  error.status = status;
+  error.retryAfter = Number.isFinite(delay) ? Math.max(0, delay) : 0;
+  error.transient = limited || [408, 500, 502, 503, 504].includes(status);
+  error.uncertain = !readOnly && (status === 408 || status >= 500);
+  throw error;
 }
 async function github(path, options = {}) {
   const readOnly = !options.method || options.method.toUpperCase() === "GET";
+  const { token, branch, repo } = state;
   for (let attempt = 0; ; attempt++) {
     try { return await githubOnce(path, options); }
     catch (error) {
       // Never retry workflow dispatch, commits, deletes or branch updates here.
       // Their result may be uncertain and a repeated request could duplicate work.
-      if (!readOnly || !error.network || error.timeout || attempt >= 2) throw error;
-      await new Promise(resolve => setTimeout(resolve, 800 * (attempt + 1)));
+      if (!readOnly || !(error.network || error.transient) || error.timeout || error.retryAfter > 8000 || attempt >= 2) throw error;
+      const delay = Math.max(error.retryAfter || 0, 800 * (attempt + 1));
+      await new Promise(resolve => setTimeout(resolve, delay));
+      if (state.closed || state.token !== token || state.branch !== branch
+          || state.repo?.owner !== repo?.owner || state.repo?.name !== repo?.name) throw error;
     }
   }
 }
@@ -513,6 +528,8 @@ function updatePipeline(phase) {
   const stages = {
     idle: ["等待", "等待", "等待"],
     dispatch: ["提交中", "等待", "等待"],
+    confirming: ["待核对", "等待", "等待"],
+    tracking: ["已提交", "待核对", "等待"],
     queued: ["已提交", "排队中", "等待"],
     build: ["已提交", "编译中", "等待"],
     artifacts: ["已提交", "已完成", "读取中"],
@@ -528,7 +545,7 @@ function updatePipeline(phase) {
     const value = values[index];
     step.querySelector(".pipeline-state").textContent = value;
     step.className = ["已提交", "已完成", "已就绪"].includes(value) ? "done"
-      : ["提交中", "排队中", "编译中", "读取中"].includes(value) ? "active"
+      : ["提交中", "排队中", "编译中", "读取中", "待核对"].includes(value) ? "active"
       : value === "未完成" ? "failed" : "";
   });
 }
@@ -724,30 +741,74 @@ async function savedBuildResults() {
     && run.status === "completed" && run.archived === true);
 }
 
-async function waitForRun() {
-  let missing = 0;
-  for (let attempt = 0; attempt < 480; attempt += 1) {
-    if (state.closed) return;
-    let run;
-    if (state.runId) {
-      try { run = await github(`${repoBase()}/actions/runs/${state.runId}`); }
-      catch (error) { if (error.status !== 404) throw error; }
-    } else {
-      const data = await github(runsQuery());
-      // The cryptographic request ID identifies this dispatch. Client clocks may
-      // differ from GitHub by seconds/minutes, so wall-clock cutoffs lose runs.
-      run = (data.workflow_runs || []).find((item) => Number.isSafeInteger(item.id) && item.id > 0
-        && (!item.head_branch || item.head_branch === state.branch)
-        && item.display_title?.trim().endsWith(` · ${state.requestId}`));
+async function dispatchBuild(inputs) {
+  try {
+    const result = await github(`${repoBase()}/actions/workflows/build.yml/dispatches`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ref: state.branch, inputs }),
+    });
+    if (Number.isSafeInteger(result?.workflow_run_id) && result.workflow_run_id > 0) {
+      state.runId = result.workflow_run_id;
     }
-    if (state.closed) return;
+    return true;
+  } catch (error) {
+    // Only a failed dispatch response is ambiguous. A failed visibility check sent no POST.
+    if (!error.uncertain) throw error;
+    return false;
+  }
+}
+
+async function waitForRun({ confirming = false, archived = null } = {}) {
+  const base = repoBase(), { branch, token, requestId } = state;
+  const current = () => !state.closed && state.token === token && state.branch === branch
+    && repoBase() === base && state.requestId === requestId;
+  let missing = 0, interruptions = 0;
+  for (let attempt = 0; attempt < 480; attempt += 1) {
+    if (!current()) return;
+    let run;
+    try {
+      if (archived) {
+        const results = await savedBuildResults();
+        run = results.find(item => item.id === archived.id && item.head_sha === archived.head_sha
+          && (item.run_attempt || 1) === (archived.run_attempt || 1));
+        if (!current()) return;
+        if (!run) {
+          setStatus("idle", "结果已变化", "当天结果已移除或更新", "请刷新全部记录后重新选择任务。", "idle");
+          return;
+        }
+      } else if (state.runId) {
+        run = await github(`${base}/actions/runs/${state.runId}`);
+        if (run.id !== state.runId || (run.head_branch && run.head_branch !== branch)) {
+          throw new Error("GitHub 返回的构建或分支与当前选择不一致，请刷新任务记录。");
+        }
+      } else {
+        const data = await github(runsQuery());
+        // Match this dispatch even if the local clock differs from GitHub's.
+        run = (data.workflow_runs || []).find(item => Number.isSafeInteger(item.id) && item.id > 0
+          && (!item.head_branch || item.head_branch === branch)
+          && item.display_title?.trim().endsWith(` · ${requestId}`));
+      }
+      interruptions = 0;
+    } catch (error) {
+      if (!current()) return;
+      if (error.network || error.transient) {
+        if (++interruptions >= 3 || error.retryAfter > 8000) throw error;
+        setStatus("running", "重新连接", "正在恢复构建状态", "连接暂时中断，稍后继续核对同一次构建。", confirming ? "confirming" : "tracking");
+        await new Promise(resolve => setTimeout(resolve, Math.max(7500, error.retryAfter || 0)));
+        continue;
+      }
+      if (error.status !== 404 || !state.runId) throw error;
+    }
+    if (!current()) return;
     if (!run) {
       const results = await savedBuildResults().catch(() => []);
-      run = results.find(item => state.runId ? item.id === state.runId : item.request_id === state.requestId);
+      run = results.find(item => state.runId ? item.id === state.runId : item.request_id === requestId);
     }
-    if (state.closed) return;
+    if (!current()) return;
     if (run) {
       missing = 0;
+      confirming = false;
       state.runId = run.id;
       if (run.archived) {
         buildLogs?.showSavedResult(run);
@@ -767,7 +828,7 @@ async function waitForRun() {
           setStatus("running", "整理中", "编译完成，正在获取产物", "正在读取本次构建的可下载文件。", "artifacts");
           try {
             const { items, shared } = await loadCurrentOutputs(run);
-            if (state.closed) return;
+            if (!current()) return;
             renderArtifacts(items);
             const detail = shared
               ? "这个任务没有可核对的产物登记。下方如有文件，属于分支的共享成品目录。"
@@ -775,6 +836,7 @@ async function waitForRun() {
               : "本次构建没有可下载的产物，文件可能已清理或被新版本替换。";
             setStatus("success", "已完成", items.length && !shared ? "构建完成，作品已就绪" : "任务已完成", detail, items.length ? "success" : "empty");
           } catch (error) {
+            if (!current()) return;
             setStatus("success", "已完成", "编译已完成", "sources/Download 中的产物列表暂时无法读取，请稍后刷新。", "empty");
           }
         } else if (["cancelled", "skipped", "neutral"].includes(run.conclusion)) {
@@ -789,13 +851,15 @@ async function waitForRun() {
       } else {
         setStatus("running", "排队中", "等待构建环境", "任务已经提交，GitHub 正在安排运行。", "queued");
       }
-    } else if (++missing >= 24) {
-      setStatus("idle", "状态待核对", "尚未关联到本次构建任务", "GitHub 暂未返回匹配任务。请刷新任务记录查看实际结果；不要重复提交。此状态不代表构建成功或失败。", "stopped");
+    } else if (++missing >= (confirming ? 8 : 24)) {
+      const detail = confirming ? "GitHub 可能已创建构建任务。" : "暂未找到匹配记录。";
+      const reference = state.runId ? `任务 ID ${state.runId}` : `请求编号 ${requestId}`;
+      setStatus("idle", "状态待核对", "尚未关联到本次构建任务", `${detail}请刷新任务记录核对${reference}，避免重复提交。`, confirming ? "confirming" : "tracking");
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 7500));
   }
-  setStatus("idle", "查看日志", "自动刷新已暂停", "网页已等待约 60 分钟，任务可能仍在运行，请在 GitHub 查看最新状态。", "stopped");
+  if (current()) setStatus("idle", "查看日志", "自动刷新已暂停", "任务可能仍在运行，请在 GitHub 查看最新状态。", "tracking");
 }
 
 submitButton.addEventListener("click", (event) => {
@@ -853,8 +917,7 @@ form.addEventListener("submit", async (event) => {
   }
   setBusy(true);
   setStatus("running", "提交中", "正在连接 GitHub", "准备启动本次构建。", "dispatch");
-  let dispatched = false;
-  let dispatchRequested = false;
+  let dispatched;
   let uploaded = false;
   try {
     await verifyWorkspace({ upload: uploadMode(), fresh: true });
@@ -867,7 +930,11 @@ form.addEventListener("submit", async (event) => {
       $("#upload-progress-wrap").hidden = false;
       $("#upload-result").hidden = true;
       $("#upload-selection-status").textContent = "源码检查通过，正在上传…";
-      const result = await IOSForgeUpload.publish({ api: github, base: repoBase(), branch, name: $("#upload-project").value.trim(), files: selectedSource.files, replace: $("#upload-replace").checked, progress: (value, copy) => { $("#upload-progress").value = value; $("#upload-progress-text").textContent = copy; } });
+      const result = await IOSForgeUpload.publish({
+        api: github, base: repoBase(), branch, repositoryId: state.workspace.id,
+        name: $("#upload-project").value.trim(), files: selectedSource.files, replace: $("#upload-replace").checked,
+        progress: (value, copy) => { $("#upload-progress").value = value; $("#upload-progress-text").textContent = copy; },
+      });
       uploaded = true;
       $("#source-directory").value = result.directory;
       const saved = $("#upload-result");
@@ -883,22 +950,28 @@ form.addEventListener("submit", async (event) => {
       $("#upload-selection-status").textContent = "上次源码已保存。上传新版本时，请重新选择文件。";
       updateSourceMode();
     }
-    dispatchRequested = true;
-    const dispatchedRun = await github(`${repoBase()}/actions/workflows/build.yml/dispatches`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ref: branch, inputs }),
-    });
-    dispatched = true;
-    if (Number.isSafeInteger(dispatchedRun?.workflow_run_id) && dispatchedRun.workflow_run_id > 0) {
-      state.runId = dispatchedRun.workflow_run_id;
+    dispatched = await dispatchBuild(inputs);
+    if (state.closed) return;
+    if (dispatched) {
+      setStatus("running", "已提交", "构建请求已发送", "正在等待 GitHub 返回本次任务。", "queued");
+    } else {
+      setStatus("running", "核对中", "正在核对构建请求", "提交响应中断，正在按请求编号查找任务。请保持页面打开。", "confirming");
     }
-    setStatus("running", "已提交", "构建请求已发送", "正在等待 GitHub 返回本次任务。", "queued");
-    await waitForRun();
+    await waitForRun({ confirming: !dispatched });
   } catch (error) {
-    if (uploadMode() && !uploaded) $("#upload-selection-status").textContent = "上传已停止，所选文件仍保留。";
-    const uncertainDispatch = dispatchRequested && !dispatched && error.network;
-    setStatus("error", uncertainDispatch ? "结果待确认" : dispatched ? "刷新中断" : "提交失败", uncertainDispatch ? "构建提交结果暂时无法确认" : dispatched ? "构建状态暂时无法刷新" : uploaded ? "源码已保存，编译未能启动" : "暂时无法提交构建", uncertainDispatch ? "请求发出后网络中断，GitHub 可能已创建构建任务。请刷新任务记录确认，不要重复点击构建；已保存的源码不必重新上传。" : dispatched ? "构建可能仍在进行，请刷新最近构建确认状态，不要重复提交。" : `${uploaded ? "无需重新上传。先刷新最近构建，确认没有新任务后可再次点击开始构建。" : ""}${error.message || "请检查网络连接后重试。"}`, "error");
+    if (state.closed) return;
+    if (uploadMode() && !uploaded) {
+      $("#upload-selection-status").textContent = "上传已停止，所选文件仍保留。";
+      $("#upload-progress-wrap").hidden = true;
+    }
+    if (dispatched !== undefined) {
+      const known = dispatched || state.runId;
+      setStatus("idle", "状态待核对", known ? "构建状态暂时无法刷新" : "构建提交结果待确认",
+        `${error.message}请刷新任务记录核对请求编号 ${inputs.request_id}，避免重复提交。`, known ? "tracking" : "confirming");
+    } else {
+      setStatus("error", "提交失败", uploaded ? "源码已保存，编译未能启动" : "暂时无法提交构建",
+        `${uploaded ? "无需重新上传。核对任务记录后可再次点击开始构建。" : ""}${error.message || "请检查网络连接后重试。"}`, "error");
+    }
   } finally {
     setBusy(false);
   }
@@ -1360,7 +1433,9 @@ function renderHistory() {
     info.append(element("span", "history-category", category));
     let action;
     if (isBuildRun(run)) {
-      action = element("button", "download-button", run.archived ? "查看结果" : "查看产物"); action.type = "button"; action.dataset.runId = String(run.id); action.disabled = state.busy;
+      const label = run.archived ? "查看结果" : run.status !== "completed" ? "查看进度"
+        : run.conclusion === "success" ? "查看产物" : "查看日志";
+      action = element("button", "download-button", label); action.type = "button"; action.dataset.runId = String(run.id); action.disabled = state.busy;
     } else {
       action = element("a", "download-button", "打开记录"); action.href = runUrl(run.id); action.target = "_blank"; action.rel = "noreferrer";
     }
@@ -1370,36 +1445,45 @@ function renderHistory() {
 }
 
 async function loadHistoryPage(page) {
-  const data = await github(`${repoBase()}/actions/runs?branch=${encodeURIComponent(state.branch)}&per_page=${historyPageSize}&page=${page}`);
-  if (state.closed) return;
+  const base = repoBase(), { branch, token } = state;
+  const current = () => !state.closed && state.token === token && state.branch === branch
+    && repoBase() === base && historyMatchesInputs();
+  const [data, saved] = await Promise.all([
+    github(`${base}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=${historyPageSize}&page=${page}`),
+    page === 1 ? savedBuildResults().catch(() => null) : [],
+  ]);
+  if (!current()) return;
   const records = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
-  const unique = new Map(state.history.map(run => [run.id, run]));
+  const unique = new Map(page === 1 ? [] : state.history.map(run => [run.id, run]));
   records.filter(run => Number.isSafeInteger(run.id) && run.id > 0 && (!run.head_branch || run.head_branch === state.branch)).forEach(run => unique.set(run.id, run));
-  if (page === 1) {
-    const saved = await savedBuildResults().catch(() => []);
-    if (state.closed) return;
-    saved.forEach(run => { if (!unique.has(run.id)) unique.set(run.id, run); });
-  }
+  saved?.forEach(run => { if (!unique.has(run.id)) unique.set(run.id, run); });
   state.history = [...unique.values()]; historyPage = page; historyHasMore = records.length === historyPageSize;
   renderHistory();
   $("#history-message").textContent = state.history.length ? `${state.repo.owner}/${state.repo.name} · ${state.branch} · ${historySummary()}${historyHasMore ? "，可继续加载更早记录" : ""}` : "这个分支暂无 Actions 记录。源码和配置仍然保留，可按需开始构建。";
+  if (saved === null) $("#history-message").textContent += " 当天保存的结果暂时无法读取，请稍后刷新。";
 }
 
 $("#refresh-history").addEventListener("click", async () => {
   if (state.busy) return;
   const repo = parseRepo(repoInput.value), token = tokenInput.value.trim();
   if (!repo || !token) { $("#history-message").textContent = "请先填写正确的仓库地址和 GitHub Token。"; return; }
-  const changed = !state.repo || repoBase(repo) !== repoBase() || state.branch !== (branchInput.value.trim() || "main");
+  const changed = !state.repo || repoBase(repo) !== repoBase() || state.branch !== (branchInput.value.trim() || "main") || state.token !== token;
   state.repo = repo; state.token = token; state.branch = branchInput.value.trim() || "main"; state.closed = false;
   if (changed) { state.runId = null; state.artifacts = []; artifactList.hidden = true; runMeta.hidden = true; setStatus("idle", "待命", "已切换仓库或分支", "选择一条构建记录查看产物。"); }
   if (changed) buildLogs?.close();
   setBusy(true, "正在读取记录…");
   $("#history-message").textContent = "正在读取 GitHub 上的全部 Actions 记录…";
-  state.history = []; selectedRuns.clear(); historyPage = 0; historyHasMore = false; renderHistory();
+  if (changed) { state.history = []; historyPage = 0; historyHasMore = false; }
+  selectedRuns.clear();
+  renderHistory();
   try {
     await verifyWorkspace({ requireBuild: false });
     await loadHistoryPage(1);
-  } catch (error) { $("#history-message").textContent = error.message; }
+  } catch (error) {
+    if (!state.closed && historyMatchesInputs()) {
+      $("#history-message").textContent = error.message + (state.history.length ? " 已保留上次读取的记录，请稍后刷新。" : "");
+    }
+  }
   finally { setBusy(false); }
 });
 $("#load-more-runs").addEventListener("click", async () => {
@@ -1532,7 +1616,8 @@ async function removeRunDiagnostics(runIds, base, branch) {
   }
   return removed;
 }
-async function removeSavedBuildResults(ids, base, branch, repository) {
+async function removeSavedBuildResults(targets, base, branch, repository) {
+  const selected = new Map(targets.map(run => [run.id, run]));
   const path = `${base}/contents/.github/iosforge-cleanup-log.json`;
   for (let attempt = 0; attempt < 3; attempt++) {
     if (state.closed || !historyMatchesInputs() || repoBase() !== base || state.branch !== branch) throw new Error("会话已变化，已停止删除结果摘要。");
@@ -1542,8 +1627,16 @@ async function removeSavedBuildResults(ids, base, branch, repository) {
     const journal = JSON.parse(decodeGitHubText(item.content));
     if (journal.version !== 1 || !Array.isArray(journal.entries)) throw new Error("无法识别清理记录格式。");
     if (!Array.isArray(journal.build_results)) return;
-    const results = journal.build_results.filter(run => !(ids.has(run?.id) && run?.repository?.toLowerCase() === repository
-      && run.head_branch === branch && run.archived === true));
+    const results = journal.build_results.filter(run => {
+      const target = selected.get(run?.id);
+      if (!target || run.repository?.toLowerCase() !== repository || run.head_branch !== branch || run.archived !== true) return true;
+      if (run.head_sha !== target.head_sha || run.path !== target.path || run.event !== target.event
+          || run.status !== "completed" || run.conclusion !== target.conclusion
+          || (run.run_attempt || 1) !== (target.run_attempt || 1) || run.request_id !== target.request_id) {
+        throw new Error("选中的构建结果已变化，请刷新后重新确认。");
+      }
+      return false;
+    });
     if (results.length === journal.build_results.length) return;
     if (!item.sha) throw new Error("未能读取清理记录的版本，刷新后再试。");
     if (state.closed || !historyMatchesInputs() || repoBase() !== base || state.branch !== branch) throw new Error("会话已变化，已停止删除结果摘要。");
@@ -1583,10 +1676,9 @@ $("#delete-selected-runs").addEventListener("click", async () => {
     if (!await confirmRunDeletion(targets)) return;
     confirmed = true;
     if (archived.length) {
-      const ids = new Set(archived.map(run => run.id));
-      await removeSavedBuildResults(ids, base, branch, repository);
+      await removeSavedBuildResults(archived, base, branch, repository);
       savedRemoved = archived.length;
-      ids.forEach(forgetRun);
+      archived.forEach(run => forgetRun(run.id));
       renderHistory();
     }
     for (const target of targets.filter(run => !run.archived)) {
@@ -1619,12 +1711,15 @@ $("#delete-selected-runs").addEventListener("click", async () => {
 });
 $("#history-list").addEventListener("click", async event => {
   const button = event.target.closest("[data-run-id]");
-  if (!button || state.busy || !historyMatchesInputs() || !state.history.some(run => String(run.id) === button.dataset.runId)) return;
+  if (!button || state.busy || !historyMatchesInputs()) return;
+  const target = state.history.find(run => String(run.id) === button.dataset.runId);
+  if (!target || !isBuildRun(target)) return;
   state.runId = Number(button.dataset.runId); state.artifacts = []; artifactList.hidden = true; downloadMessage.hidden = true;
   state.closed = false;
   buildLogs?.start({ base: repoBase(), repoName: `${state.repo.owner}/${state.repo.name}`, branch: state.branch, token: state.token });
   setBusy(true, "正在读取构建…");
-  try { await waitForRun(); } catch (error) { setStatus("error", "刷新中断", "无法读取本次构建", error.message); }
+  try { await waitForRun({ archived: target.archived ? target : null }); }
+  catch (error) { if (!state.closed) setStatus("idle", "刷新中断", "无法读取本次构建", error.message, "tracking"); }
   finally { setBusy(false); }
 });
 

@@ -727,14 +727,12 @@ def diagnostic_jobs(manifest: dict, run: dict) -> list[dict]:
             or value.get("head_sha") != run.get("head_sha")):
         return []
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from iosforge.diagnostics import clean
+    from iosforge.diagnostics import clean, focus_error
     jobs = []
     for job in value.get("jobs", [])[:3]:
         if not isinstance(job, dict) or type(job.get("id")) is not int:
             continue
-        text = clean(str(job.get("text", "")))
-        if len(text) > 6000:
-            text = text[:4000] + "\n[…摘要已截断…]\n" + text[-2000:]
+        text = focus_error(clean(str(job.get("text", ""))), 6000, 2000)
         jobs.append({"id": job["id"], "name": clean(str(job.get("name", "")))[:200],
                      "status": "completed", "conclusion": job.get("conclusion", "failure"),
                      "steps": job.get("steps", [])[:20], "text": text,
@@ -775,7 +773,7 @@ def build_notification_body(owner: str, config: dict, run: dict, manifest: dict)
     details = []
     if conclusion != "success":
         for job in diagnostic_jobs(manifest, run):
-            text = job["text"] or job["notice"]
+            text = "\n".join(filter(None, (job["text"], job["notice"])))
             if text:
                 fence = "`" * max(3, max((len(value) + 1 for value in re.findall(r"`+", text)), default=3))
                 details.extend(["", f"#### 实际报错 · {job['name']}", fence + "text", text, fence])

@@ -12,8 +12,19 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-ERROR = re.compile(r"\berror\b|fatal|exception|traceback|undefined (?:symbols|reference)|ld:|\bfailed\b|失败|错误|(?:g?make(?:\[\d+\])?:).*\*\*\*|no rule to make target|missing separator|cannot find|not found|dpkg[^\n]*:", re.I)
+PRIMARY_ERROR = re.compile(
+    r"\b(?:fatal )?error:\s|\bld(?:64)?:\s+(?!warning:)|undefined (?:symbols|reference)"
+    r"|no rule to make target|missing separator|^Traceback \(most recent call last\)",
+    re.I | re.M,
+)
+ERROR = re.compile(
+    r"\berror\b|fatal|exception|traceback|undefined (?:symbols|reference)|\bld(?:64)?:"
+    r"|\bfailed\b|失败|错误|g?make(?:\[\d+\])?:.*\*\*\*|no rule to make target|missing separator"
+    r"|cannot find|not found|\bdpkg(?:-deb)?:", re.I,
+)
 MAX_READ = 16 * 1024 * 1024
+LOG_WINDOW = 350_000
+READ_LIMIT_NOTE = "[原始日志超过 16 MiB，摘要仅覆盖前 16 MiB。]"
 
 
 def clean(text: str, token: str = "") -> str:
@@ -23,18 +34,35 @@ def clean(text: str, token: str = "") -> str:
     text = re.sub(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", "[私钥已隐藏]", text, flags=re.S)
     text = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,})\b", "[TOKEN 已隐藏]", text)
     text = re.sub(r"(authorization\s*[:=]\s*(?:bearer|basic)\s+)\S+", r"\1[已隐藏]", text, flags=re.I)
-    return re.sub(r"((?:token|password|secret|api[_-]?key|sig)\s*[=:]\s*)[^\s&\"']+", r"\1[已隐藏]", text, flags=re.I)
+    return re.sub(
+        r"""((?:token|password|secret|api[_-]?key|sig)["']?[ \t]*[=:][ \t]*)(?:"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s&"']+)""",
+        r"\1[已隐藏]", text, flags=re.I,
+    )
+
+
+def focus_error(text: str, limit: int, tail: int) -> str:
+    """Keep the first compiler diagnostic and the final failure within a fixed budget."""
+    if len(text) <= limit:
+        return text
+    match = PRIMARY_ERROR.search(text) or ERROR.search(text)
+    if not match:
+        return text[-limit:]
+    start = max(0, match.start() - 512)
+    if start >= len(text) - limit:
+        return text[-limit:]
+    marker = "\n[…中间日志已省略…]\n"
+    return text[start:start + limit - tail - len(marker)] + marker + text[-tail:]
 
 
 def excerpt(text: str) -> str:
-    lines = text.splitlines()
+    lines = focus_error(text, LOG_WINDOW, LOG_WINDOW - 4000).splitlines()
     selected: set[int] = set()
     for i, line in enumerate(lines):
         if ERROR.search(line):
             selected.update(range(max(0, i - 3), min(len(lines), i + 6)))
     # Keep the first actual error and a final failure summary, not only exit 2.
     result = "\n".join(lines[i] for i in sorted(selected)) if selected else "\n".join(lines[-60:])
-    return result if len(result) <= 16000 else result[:12000] + "\n[…摘要已截断…]\n" + result[-4000:]
+    return focus_error(result, 16000, 4000)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -61,16 +89,18 @@ def read_job_log(api, job_id: int) -> str:
         # A signed download URL must never receive the repository token.
         response = urlopen(Request(location.geturl(), headers={"User-Agent": "iOSForge-diagnostics"}), timeout=30)
     with response:
-        tail = b""
-        total = 0
-        while total < MAX_READ:
-            block = response.read(min(65536, MAX_READ - total))
+        data = bytearray()
+        while len(data) <= MAX_READ:
+            block = response.read(min(65536, MAX_READ + 1 - len(data)))
             if not block:
                 break
-            total += len(block)
-            tail = (tail + block)[-350000:]
-    note = "[日志较大，仅读取前 16 MiB 的末尾片段]\n" if total == MAX_READ else ""
-    return note + tail.decode("utf-8", "replace")
+            data.extend(block)
+    clipped = len(data) > MAX_READ
+    if clipped:
+        del data[MAX_READ:]
+    # Redact before slicing so that cutting through a private key cannot expose its tail.
+    text = focus_error(clean(data.decode("utf-8", "replace"), api.token), LOG_WINDOW, LOG_WINDOW - 4000)
+    return text + ("\n" + READ_LIMIT_NOTE if clipped else "")
 
 
 def collect(api, branch: str, run_id: int, attempt: int, read_log=read_job_log) -> dict:
@@ -89,8 +119,12 @@ def collect(api, branch: str, run_id: int, attempt: int, read_log=read_job_log) 
         for retry in range(3):
             try:
                 text = read_log(api, job["id"])
+                if not text.strip():
+                    raise RuntimeError("Empty job log")
+                notice = READ_LIMIT_NOTE if text.endswith(READ_LIMIT_NOTE) else ""
                 break
             except Exception:
+                text = ""
                 notice = "GitHub 暂未提供原始报错正文；以下仅为失败步骤，请打开该任务原始记录。"
                 if retry < 2:
                     time.sleep(retry + 1)
@@ -98,7 +132,7 @@ def collect(api, branch: str, run_id: int, attempt: int, read_log=read_job_log) 
                  for step in job.get("steps", []) if step.get("conclusion") in {"failure", "timed_out"}]
         details.append({"id": job["id"], "name": clean(str(job.get("name", "")), api.token),
                         "conclusion": job["conclusion"], "steps": steps,
-                        "text": excerpt(clean(text, api.token)), "notice": "" if text else notice})
+                        "text": excerpt(clean(text, api.token)), "notice": notice})
         if len(details) == 6:
             break
     return {"version": 1, "attempt": attempt, "head_sha": run.get("head_sha"), "jobs": details}
@@ -116,6 +150,10 @@ def save(api, branch: str, run_id: int, value: dict) -> None:
                 or manifest.get("repository", "").casefold() != api.repository.casefold()
                 or manifest.get("cleanup_pending")):
             raise RuntimeError("构建登记已改变或正在清理，已停止写入诊断。")
+        previous = manifest.get("diagnostics") or {}
+        if (manifest.get("source_head_sha", value.get("head_sha")) != value.get("head_sha")
+                or previous.get("attempt", 0) > value.get("attempt", 0)):
+            raise RuntimeError("构建提交或运行次数已变化，已停止写入旧诊断。")
         manifest["diagnostics"] = value
         try:
             api.request("PUT", "/contents" + path, {

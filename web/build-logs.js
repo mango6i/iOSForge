@@ -1,7 +1,8 @@
 /* Viewer for GitHub build logs and the repository's current-day cleanup record. */
 (() => {
   "use strict";
-  const errorPattern = /\berror\b|fatal|exception|traceback|undefined (?:symbols|reference)|ld:|\bfailed\b|失败|错误|(?:g?make(?:\[\d+\])?:).*\*\*\*|no rule to make target|missing separator|cannot find|not found|dpkg[^\n]*:/i;
+  const primaryError = /\b(?:fatal )?error:\s|\bld(?:64)?:\s+(?!warning:)|undefined (?:symbols|reference)|no rule to make target|missing separator|^Traceback \(most recent call last\)/im;
+  const errorPattern = /\berror\b|fatal|exception|traceback|undefined (?:symbols|reference)|\bld(?:64)?:|\bfailed\b|失败|错误|g?make(?:\[\d+\])?:.*\*\*\*|no rule to make target|missing separator|cannot find|not found|\bdpkg(?:-deb)?:/i;
   const labels = { queued: "排队中", waiting: "等待中", in_progress: "执行中", completed: "已结束", success: "成功", failure: "失败", cancelled: "已取消", skipped: "已跳过", timed_out: "超时", action_required: "需要处理" };
   function clean(value, token = "") {
     let text = String(value || "");
@@ -10,24 +11,39 @@
       .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[私钥已隐藏]")
       .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,})\b/g, "[TOKEN 已隐藏]")
       .replace(/(authorization\s*[:=]\s*(?:bearer|basic)\s+)\S+/gi, "$1[已隐藏]")
-      .replace(/((?:token|password|secret|api[_-]?key|sig)\s*[=:]\s*)[^\s&"']+/gi, "$1[已隐藏]")
+      .replace(/((?:token|password|secret|api[_-]?key|sig)["']?[ \t]*[=:][ \t]*)(?:"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s&"']+)/gi, "$1[已隐藏]")
       .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+  }
+  function focusError(text, limit, tail) {
+    if (text.length <= limit) return text;
+    const first = primaryError.exec(text) || errorPattern.exec(text);
+    if (!first) return text.slice(-limit);
+    const start = Math.max(0, first.index - 512);
+    if (start >= text.length - limit) return text.slice(-limit);
+    const marker = "\n[…中间日志已省略…]\n";
+    return text.slice(start, start + limit - tail - marker.length) + marker + text.slice(-tail);
   }
   function errorContext(text) {
     const lines = text.split("\n"), selected = new Set();
     lines.forEach((line, i) => { if (errorPattern.test(line)) for (let n = Math.max(0, i - 3); n <= Math.min(lines.length - 1, i + 5); n++) selected.add(n); });
     let last = -2;
-    return [...selected].sort((a, b) => a - b).map(i => { const prefix = i > last + 1 ? "\n…\n" : ""; last = i; return prefix + lines[i]; }).join("\n").slice(-35000);
+    const context = [...selected].sort((a, b) => a - b).map(i => { const prefix = i > last + 1 ? "\n…\n" : ""; last = i; return prefix + lines[i]; }).join("\n");
+    return focusError(context, 35000, 12000);
   }
-  async function readTail(response) {
+  async function readTail(response, token = "") {
     const maxRead = 16 * 1024 * 1024, keep = 350000;
+    function finish(raw, incomplete = false) {
+      // Mask secrets before splitting the log, including keys that span chunks.
+      const safe = clean(raw, token);
+      return { text: focusError(safe, keep, keep - 4000), clipped: incomplete || safe.length > keep, incomplete };
+    }
     if (!response.body?.getReader) {
       if (Number(response.headers?.get("content-length")) > maxRead) throw new Error("任务日志较大，请在 GitHub 查看原始日志。");
       const text = await response.text();
-      return { text: text.slice(-keep), clipped: text.length > keep };
+      return finish(text.slice(0, maxRead), text.length > maxRead);
     }
     const reader = response.body.getReader(), decoder = new TextDecoder();
-    let bytes = 0, text = "", clipped = false;
+    let bytes = 0, text = "";
     try {
       while (true) {
         const chunk = await reader.read();
@@ -35,11 +51,12 @@
         const accepted = chunk.value.subarray(0, maxRead - bytes);
         bytes += accepted.byteLength;
         text += decoder.decode(accepted, { stream: true });
-        if (text.length > keep) { text = text.slice(-keep); clipped = true; }
-        if (bytes >= maxRead) { await reader.cancel(); return { text, clipped: true, incomplete: true }; }
+        if (accepted.byteLength < chunk.value.byteLength) {
+          await reader.cancel();
+          return finish(text + decoder.decode(), true);
+        }
       }
-      text += decoder.decode();
-      return { text: clipped ? text.slice(text.indexOf("\n") + 1) : text, clipped };
+      return finish(text + decoder.decode());
     } finally { reader.releaseLock(); }
   }
   function create({ onCleanupStatus } = {}) {
@@ -138,6 +155,11 @@
       entries = entries.slice(-80); render();
     }
     function selectedJobs() { return jobs.filter(job => jobSelect.value === "all" || String(job.id) === jobSelect.value); }
+    function revealFailure() {
+      if (!failure(run)) return;
+      if (!selectedJobs().some(failure)) jobSelect.value = "all";
+      stopCleanupTimers();
+    }
     function cleanupChecks() {
       const records = new Map(cleanupRuns.map(item => [Number(item.id), item]));
       for (const check of cleanupRecord?.checks || []) {
@@ -197,22 +219,27 @@
       if (jobSelect.value === "cleanup") return cleanupSections(errorsOnly);
       const result = [];
       const activity = entries.filter(item => !errorsOnly || item.kind === "error").map(item => `[${item.time}] ${item.text}`).join("\n");
-      if (activity) result.push(["页面动态", activity]);
-      selectedJobs().sort((a, b) => errorsOnly ? Number(b.conclusion === "failure") - Number(a.conclusion === "failure") : 0).forEach(job => {
+      if (activity && !failure(run)) result.push(["页面动态", activity]);
+      selectedJobs().sort((a, b) => Number(failure(b)) - Number(failure(a))).forEach(job => {
         const lines = (job.steps || []).filter(step => !errorsOnly || ["failure", "timed_out"].includes(step.conclusion)).map(step => `${step.number}. ${step.name} · ${labels[step.conclusion || step.status] || step.status}`);
         const stored = documents.get(job.id);
         const diagnostic = diagnostics.get(job.id);
         const raw = stored?.text || "";
         const matches = errorsOnly ? errorContext(raw) : "";
         const tailFallback = errorsOnly && failure(job) && raw && !matches;
-        const text = errorsOnly ? matches || (tailFallback ? raw.slice(-12000) : "") : raw.slice(-70000);
-        const note = stored?.incomplete ? "[日志较大，仅读取前 16 MB；这里显示所读部分的末尾，并非完整日志。]" : stored?.clipped || raw.length > 70000 ? "[为控制当前页内存与显示长度，仅显示日志末尾；完整输出请在 GitHub 查看。]" : "";
-        const summary = diagnostic?.text ? `\n构建错误摘要：\n${diagnostic.text}` : "";
+        const text = errorsOnly ? matches || (tailFallback ? raw.slice(-12000) : "") : focusError(raw, 70000, 58000);
+        const note = stored?.incomplete ? "[原始日志超过 16 MiB，仅读取前 16 MiB。]" : stored?.clipped || raw.length > 70000 ? "[长日志已精简，优先显示编译报错和末尾输出。]" : "";
+        const summary = diagnostic?.text ? ["\n构建错误摘要", diagnostic.notice, diagnostic.text].filter(Boolean).join("\n") : "";
         const missing = failure(job) && !raw && !diagnostic?.text ? `\n${diagnostic?.notice || "GitHub 报错正文暂未读取到；这不表示没有错误。可刷新日志，或打开此任务的原始记录。"}` : "";
         const source = failure(job) ? run.archived ? "\n原始任务已按规则清理，当前显示当天保留的错误摘要。" : `\n原始任务：https://github.com/${context.repoName}/actions/runs/${run.id}/job/${job.id}` : "";
         const body = [...lines, summary, text ? `\n${note}${tailFallback ? "\n[未匹配常见错误关键字，以下保留失败任务末尾输出。]" : ""}\n${text}` : "", missing, source].filter(Boolean).join("\n");
         if (body) result.push([clean(`${job.name} · ${labels[job.conclusion || job.status] || job.status}`, context?.token), clean(body, context?.token)]);
       });
+      if (failure(run) && !jobs.length) {
+        const hint = run.archived ? "当天记录中没有保存报错正文。" : "暂未读取到失败步骤，请刷新日志或打开 GitHub 原始任务。";
+        result.push(["构建失败", hint]);
+      }
+      if (activity && failure(run)) result.push(["页面动态", activity]);
       return result;
     }
     function emptyLogMessage(errorsOnly) {
@@ -249,7 +276,8 @@
       q("#logs-count").textContent = `${lineCount} 行显示内容 · ${jobSelect.value === "cleanup" ? "仅保留今天" : "仅内存"}`;
       q("#logs-copy").disabled = !parts.length; q("#logs-clear").disabled = !parts.length;
       q("#logs-refresh").disabled = !context || busy || (jobSelect.value !== "cleanup" && (!run || run.archived));
-      output.scrollTop = q("#logs-follow").checked ? output.scrollHeight : previousScroll;
+      const finishedFailure = failure(run) && jobSelect.value !== "cleanup";
+      output.scrollTop = q("#logs-follow").checked ? (finishedFailure ? 0 : output.scrollHeight) : previousScroll;
     }
     async function request(path, current, asText = false, attempt = 0) {
       const generation = epoch;
@@ -260,7 +288,7 @@
         if (current.token) headers.Authorization = `Bearer ${current.token}`;
         const response = await fetch(`https://api.github.com${current.base}${path}`, { method: "GET", cache: "no-store", signal: controller.signal, headers });
         if (!response.ok) { const error = new Error(response.status === 403 || response.status === 401 ? "请检查 Token 的 Actions 读取权限或请求额度。" : `GitHub 暂未提供日志（${response.status}）。`); error.status = response.status; throw error; }
-        return asText ? await readTail(response) : await response.json();
+        return asText ? await readTail(response, current.token) : await response.json();
       } catch (error) {
         const transport = error?.name === "TypeError" || error?.name === "AbortError";
         const same = generation === epoch && context && context.base === current.base
@@ -371,6 +399,7 @@
         resetJobOptions(selected);
         jobs.forEach(job => { const option = el("option", clean(job.name, current.token)); option.value = String(job.id); jobSelect.append(option); });
         jobSelect.value = selected === "cleanup" || jobs.some(job => String(job.id) === selected) ? selected : "all";
+        if (phase !== lastState) revealFailure();
         render();
         let waiting = 0, unavailable = 0;
         const failedJobs = jobs.filter(failure);
@@ -393,14 +422,15 @@
           } catch { /* Older, cleaned or not-yet-finished runs may have no saved summary. */ }
         })() : Promise.resolve();
         // Native job logs may not exist until the job completes. Never manufacture output.
-        await Promise.all([...jobs].sort((a, b) => Number(b.conclusion === "failure") - Number(a.conclusion === "failure")).slice(0, 6).map(async job => {
+        await Promise.all([...jobs].sort((a, b) => Number(failure(b)) - Number(failure(a))).slice(0, 6).map(async job => {
           if (!['completed', 'in_progress'].includes(job.status) || job.conclusion === "skipped") return;
           const stored = documents.get(job.id);
           if (stored?.complete && !force) return;
           try {
             const content = await request(`/actions/jobs/${job.id}/logs`, current, true);
             if (generation !== epoch) return;
-            documents.set(job.id, { ...content, text: clean(content.text, current.token), complete: job.status === "completed" });
+            if (!content.text.trim()) { unavailable++; return; }
+            documents.set(job.id, { ...content, complete: job.status === "completed" });
           } catch (error) {
             if (generation !== epoch) return;
             if (job.status !== "completed" && [404, 409].includes(error.status)) waiting++; else unavailable++;
@@ -408,20 +438,34 @@
         }));
         await diagnosticRead;
         if (generation !== epoch) return;
-        if (unavailable && !diagnostics.size && failure(selectedRun) && await recoverSavedResult(current, selectedRun, generation)) return;
+        const savedErrors = failedJobs.some(job => diagnostics.get(job.id)?.text);
+        const hasErrors = savedErrors || failedJobs.some(job => documents.get(job.id)?.complete);
+        if (failure(selectedRun) && !hasErrors && await recoverSavedResult(current, selectedRun, generation)) return;
+        if (generation !== epoch) return;
         lastSync = Date.now(); lastState = phase;
-        notice.textContent = failure(selectedRun)
-          ? `编译失败，报错已保留在本页，可复制诊断。${diagnostics.size ? "已读取对应任务的构建错误摘要。" : ""}${unavailable ? "部分原始日志尚未开放或被浏览器跨域限制，可稍后刷新或打开 GitHub 日志。" : ""}`
-          : `步骤已更新，正在等待后续输出。${waiting || !documents.size ? "运行中的原始日志可能尚未开放；这不是逐行日志直播。" : "已显示 GitHub 当前可读取的原文。"}${unavailable ? "部分日志暂时无法读取。" : ""}`;
-        q("#logs-badge").textContent = failure(selectedRun) ? "报错暂留" : "正在更新";
+        if (failure(selectedRun)) {
+          notice.textContent = hasErrors
+            ? `构建失败，可点“只看错误”查看报错并复制。${savedErrors ? "已读取对应任务的构建错误摘要。" : ""}`
+            : "构建失败，暂未取得报错正文。请刷新日志，或登录当前仓库查看原始任务。";
+          q("#logs-badge").textContent = hasErrors ? "报错暂留" : "待取报错";
+        } else {
+          notice.textContent = `步骤已更新，正在等待后续输出。${waiting || !documents.size ? "运行中的原始日志可能尚未开放；这不是逐行日志直播。" : "已显示 GitHub 当前可读取的原文。"}${unavailable ? "部分日志暂时无法读取。" : ""}`;
+          q("#logs-badge").textContent = "正在更新";
+        }
       } catch (error) {
         if (generation !== epoch) return;
-        if (error.status === 404 && await recoverSavedResult(current, selectedRun, generation)) return;
+        if ((error.status === 404 || failure(selectedRun)) && await recoverSavedResult(current, selectedRun, generation)) return;
+        if (generation !== epoch) return;
+        if (failure(selectedRun)) {
+          revealFailure();
+          q("#logs-badge").textContent = "刷新中断";
+        }
         notice.textContent = `日志刷新中断，已有文字暂留；不会影响云端编译。${error.message || "请稍后重试。"}`;
       } finally { if (generation === epoch) { busy = false; render(); } }
     }
     function showSavedResult(result) {
       if (!context || paused) return;
+      stopCleanupTimers();
       epoch++; controllers.forEach(controller => controller.abort()); controllers.clear(); busy = false;
       run = { ...result }; documents.clear(); diagnostics.clear();
       jobs = (Array.isArray(result.diagnostic_jobs) ? result.diagnostic_jobs : []).slice(0, 3)

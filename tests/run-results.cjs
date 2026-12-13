@@ -1,6 +1,88 @@
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const app = fs.readFileSync(require('node:path').join(__dirname, '../web/app.js'), 'utf8');
 const code = app.slice(app.indexOf('function runsQuery()'), app.indexOf('submitButton.addEventListener'));
+async function longPluginLog() {
+  const context = vm.createContext({ TextDecoder, Uint8Array });
+  const logs = fs.readFileSync(require('node:path').join(__dirname, '../web/build-logs.js'), 'utf8');
+  vm.runInContext(logs, context);
+  const { readTail, errorContext, clean } = context.IOSForgeLogs;
+  const marker = 'Plugin.xm:88:13: fatal error: MissingHeader.h';
+  const raw = 'Build: compiling\n'.repeat(8000) + marker + '\n{"secret":"masked example"}\n'
+    + '-----BEGIN PRIVATE KEY-----\n' + 'confidential\n'.repeat(30000) + '-----END PRIVATE KEY-----\n'
+    + 'more output\n'.repeat(40000) + 'make[2]: *** failed\n'.repeat(2500) + 'gmake: *** Error 2';
+  for (const response of [new Response(raw), { text: async () => raw }]) {
+    const window = await readTail(response);
+    assert(window.clipped && window.text.length <= 350000);
+    assert(!window.text.includes('masked example') && !window.text.includes('confidential'));
+    const report = errorContext(window.text);
+    assert(report.includes(marker));
+    assert(report.endsWith('gmake: *** Error 2'));
+    assert(report.length <= 35000);
+  }
+  assert.equal(errorContext('Build: unrelated step'), '');
+  assert(!clean('password="not public"').includes('not public'));
+}
+async function interruptedDispatch(mode) {
+  const requestId = 'c'.repeat(24);
+  const state = { repo: { owner: 'owner', name: 'Private' }, branch: 'main', token: 'fixture', requestId,
+    workspace: { id: 12, private: true } };
+  const statuses = [], posted = [], displayed = [];
+  const run = { id: 45, status: 'completed', conclusion: 'failure', head_branch: 'main',
+    display_title: 'iOSForge · dylib · main · ' + requestId };
+  let queries = 0;
+  const respond = (data, status = 200) => ({ ok: status < 300, status, json: async () => data });
+  const context = vm.createContext({
+    state, Intl, Date, encodeURIComponent, setTimeout: callback => queueMicrotask(callback),
+    repoBase: () => '/repos/owner/Private', setStatus: (...args) => statuses.push(args),
+    renderRun: value => displayed.push(value), buildLogs: { update() {} },
+    fetch: async (url, options) => {
+      if (url.endsWith('/owner/Private')) {
+        if (mode === 'preflight') throw new TypeError('network');
+        return respond({ id: 12, full_name: 'owner/Private', private: true, owner: { type: 'User', login: 'owner' } });
+      }
+      if (url.endsWith('/dispatches')) {
+        posted.push(JSON.parse(options.body));
+        if (mode === 'gateway') return respond({}, 502);
+        if (mode === 'denied') return respond({}, 403);
+        if (mode === 'truncated') return { ok: true, status: 200, json: async () => { throw new SyntaxError('EOF'); } };
+        throw new TypeError('network');
+      }
+      if (url.includes('/contents/')) return respond(null, 404);
+      assert(url.includes('/workflows/build.yml/runs?'));
+      queries++;
+      if (mode === 'offline' && queries <= 3) return respond(null, 503);
+      if (mode === 'switch') state.branch = 'other';
+      return respond({ workflow_runs: [
+        { ...run, id: 23, head_branch: 'other' },
+        { ...run, id: 24, display_title: 'iOSForge · deb · main · unrelated' },
+        ...(mode === 'missing' ? [] : [run]),
+      ] });
+    },
+  });
+  vm.runInContext(app.slice(app.indexOf('async function githubOnce('), app.indexOf('function utf8Base64(')) + code, context);
+  const request = context.dispatchBuild({ request_id: requestId, build_type: 'dylib' });
+  if (mode === 'preflight' || mode === 'denied') {
+    await assert.rejects(request, error => !error.uncertain);
+    assert.equal(posted.length, mode === 'preflight' ? 0 : 1);
+    return;
+  }
+  assert.equal(await request, false);
+  await context.waitForRun({ confirming: true });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].inputs.request_id, requestId);
+  if (mode === 'missing') {
+    assert.equal(queries, 8);
+    assert.equal(statuses.at(-1)[4], 'confirming');
+    assert(statuses.at(-1)[3].includes(requestId));
+  } else if (mode === 'switch') {
+    assert.equal(displayed.length, 0);
+    assert.equal(statuses.length, 0);
+  } else {
+    assert.deepEqual(displayed.map(item => item.id), [45]);
+    assert.equal(statuses.at(-1)[1], '构建失败');
+    if (mode === 'offline') assert.equal(queries, 4);
+  }
+}
 async function scenario({ conclusion = 'failure', archived = false, skew = 3600000, wrongRepository = false, mismatch = false } = {}) {
   const id = 'a'.repeat(24), statuses = [], displayed = [], state = { repo: { owner: 'owner', name: 'Private' }, branch: 'main', token: 'fixture', requestId: id, startedAt: Date.now() + skew, knownRuns: new Set([9]) };
   const receipt = { repository: wrongRepository ? 'other/Public' : 'owner/Private', id: 9, run_number: 1, path: '.github/workflows/build.yml', event: 'workflow_dispatch', archived: true, status: 'completed', conclusion, head_branch: 'main', request_id: id };
@@ -47,6 +129,12 @@ async function outputScenario({ manifest = true, empty = false } = {}) {
   return { names: Array.from(result.items, item => item.name), shared: result.shared };
 }
 (async () => {
+  await longPluginLog();
+  console.log('PASS early compiler errors, final make status and secret masking in long logs');
+  for (const mode of ['network', 'gateway', 'offline', 'truncated', 'switch', 'missing', 'preflight', 'denied']) {
+    await interruptedDispatch(mode);
+  }
+  console.log('PASS interrupted dispatch reconciliation, matching request IDs and no duplicate POST');
   for (const conclusion of ['success', 'failure', 'timed_out', 'cancelled']) {
     for (const skew of [-86400000, 86400000]) {
       const result = await scenario({ conclusion, skew }); assert.equal(result.queries, 1, 'exact request id survives arbitrary clock skew and baseline list overlap');

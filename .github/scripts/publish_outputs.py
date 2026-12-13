@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -36,19 +37,32 @@ def required_env(name: str) -> str:
 
 
 def collect_outputs(output_dir: Path) -> list[Path]:
-    files = sorted(path for path in output_dir.rglob("*") if path.is_file() and path.suffix.lower() in ALLOWED_SUFFIXES)
-    if not files:
-        raise RuntimeError("No .ipa, .deb or .dylib file was produced.")
+    # Never scan dist. It can contain older products, including the same type.
+    if output_dir.is_symlink() or not output_dir.is_dir():
+        raise RuntimeError("Invalid build output directory.")
+    products = json.loads(required_env("IOSFORGE_OUTPUT_FILES"))
+    if not isinstance(products, list) or not products:
+        raise RuntimeError("Missing files for the current build.")
+    kind = os.environ.get("IOSFORGE_BUILD_TYPE", "auto")
+    allowed = ALLOWED_SUFFIXES if kind == "auto" else ALLOWED_SUFFIXES.intersection({"." + kind})
+    files: list[Path] = []
     names: set[str] = set()
-    for path in files:
-        if path.name in names:
-            raise RuntimeError(f"Duplicate output filename: {path.name}")
-        names.add(path.name)
+    for name in products:
+        if not isinstance(name, str) or any(ord(c) < 32 or c in "/\\" for c in name) or Path(name).suffix.lower() not in allowed:
+            raise RuntimeError("Unexpected output filename or build type.")
+        path = output_dir / name
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(f"Missing or invalid build output: {name}")
+        key = unicodedata.normalize("NFC", name).casefold()
+        if key in names:
+            raise RuntimeError(f"Duplicate output filename: {name}")
+        names.add(key)
         size = path.stat().st_size
         if size <= 0:
             raise RuntimeError(f"Output file is empty: {path.name}")
         if size > MAX_FILE_SIZE:
             raise RuntimeError(f"{path.name} exceeds the 95 MiB repository limit. Reduce its size or use external storage.")
+        files.append(path)
     return files
 
 
@@ -207,7 +221,7 @@ def main() -> int:
     parser.add_argument("--output-dir", default="dist")
     args = parser.parse_args()
     repository_root = Path.cwd()
-    files = collect_outputs((repository_root / args.output_dir).resolve())
+    files = collect_outputs(repository_root / args.output_dir)
     repository = required_env("IOSFORGE_REPOSITORY")
     branch = required_env("IOSFORGE_BRANCH")
     run_id = required_env("IOSFORGE_RUN_ID")

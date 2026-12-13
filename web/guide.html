@@ -196,11 +196,16 @@ package_scheme = "rootless"</code></pre></div>
                 <li><strong>确认源码来源。</strong><p>首次上传按第二节操作。已上传过的项目选“使用仓库源码”，源码目录填写 <code>sources/MyPlugin</code> 等实际路径。留空会搜索整个仓库；多个项目时务必填写，避免无法唯一选择。</p></li>
                 <li><strong>确认仓库、分支、Token，点击主按钮。</strong><p>本地源码模式是“上传并编译”；仓库模式是“开始构建”。开始后输入暂时锁定，避免请求过程中换错仓库。不要重复点击或在另一窗口同时提交同一个项目。</p></li>
                 <li><strong>看右侧“构建动态”。</strong><p>排队中：等待 GitHub 提供云端电脑。编译中：正在安装依赖和编译。已完成：下方出现可下载产物。首次需要准备环境和依赖，通常比后续慢，实际时间取决于工程。</p></li>
-                <li><strong>离开后回来，点“刷新全部记录”。</strong><p>重新填写 Token，确认同一仓库和分支，点击“任务记录 → 刷新全部记录”。编译工作流可点“查看产物”；网页发布和环境检查可点“打开记录”。正在运行的任务会继续显示；关闭网页不会取消已提交的云端任务。</p></li>
+                <li><strong>离开后回来，点“刷新全部记录”。</strong><p>重新填写 Token，确认同一仓库和分支，点击“任务记录 → 刷新全部记录”。运行中点“查看进度”，成功点“查看产物”，失败点“查看日志”，已清理的记录点“查看结果”。网页发布和环境检查可点“打开记录”。关闭网页不会取消已提交的云端任务。</p></li>
               </ol>
-              <div class="guide-callout"><strong>失败不等于源码丢了。</strong><p>上传和编译是两个阶段。出现“源码已保存，编译未能启动”时，先刷新记录排除重复任务，再重试构建。出现源码编译错误时，先看工作台的“运行日志”；工具不会自动修复任意项目的代码。</p></div>
+              <div class="guide-callout"><strong>断线后先看源码是否已保存。</strong><p>上传中断时，保留当前页和已选文件，再点“上传并编译”，同一仓库中已校验的分块可以复用。刷新或关闭页面后需要重新选择文件。</p><p>如果显示“源码已保存”，网页会尝试按本次请求编号查找已提交的任务，不会自动重复提交。若显示“状态待核对”，先点“刷新全部记录”，再到当前仓库的 Actions 核对请求编号。确认没有同一任务后，选“使用仓库源码”，填写已保存的目录，再点“开始构建”。</p></div>
               <h3>运行日志与“复制给 AI”怎么用？</h3>
-              <ol class="guide-steps"><li><strong>构建时看右侧“运行日志”。</strong><p>页面约每 15 秒读取步骤状态，显示当前执行到哪里。GitHub 的编译原文按接口可用情况读取，运行中可能尚未开放；这不是逐行日志直播，也不会用模拟文字冒充实际输出。</p></li><li><strong>失败时先点“只看错误”。</strong><p>它会显示失败步骤、匹配到的报错和附近上下文。任务下拉框可以选择某个具体任务；点“刷新日志”可重新读取 GitHub 当前提供的内容。没有匹配到错误不代表没有错误，请结合原始日志判断。</p></li><li><strong>点击“复制给 AI”，再粘贴到对话里。</strong><p>复制内容会包含仓库、分支、提交、任务编号、已知构建参数以及当前显示的日志片段。把出错的源码文件一起交给 AI，要求先找根因再修改。复制前检查内容是否含私密代码；常见 Token / 私钥遮盖只是辅助，不是完整的敏感信息保护。</p></li><li><strong>用完清空，不自动留下副本。</strong><p>成功后日志自动清空；失败时只在当前页内存暂留，刷新、关闭页面或切换仓库后清空。点“清空并暂停”会立刻清空并停止读取，直到你手动刷新日志。网页不保存日志到浏览器存储、下载文件或源码仓库；你主动复制到剪贴板的内容由你自行保管。</p></li></ol>
+              <ol class="guide-steps">
+                <li><strong>构建时看右侧“运行日志”。</strong><p>页面定期读取步骤状态。GitHub 可能在任务结束后才提供完整编译原文。暂时读不到日志时，可点“刷新日志”。</p></li>
+                <li><strong>失败后点“查看日志”，再点“只看错误”。</strong><p>工作台会优先列出失败任务。先看第一处编译错误和附近的文件名、行号，再看末尾的失败信息。每份原始日志最多读取前 16 MiB。若提示截断或没有匹配到错误，请在清理前打开原始任务查看完整日志。</p></li>
+                <li><strong>分享前检查“复制给 AI”的内容。</strong><p>复制内容包含仓库、分支、提交、任务编号、已知构建参数和当前日志片段。常见 Token 和私钥会被遮盖，仍需手动检查并移除敏感信息和私密代码。</p></li>
+                <li><strong>区分页面日志和仓库摘要。</strong><p>成功后本页临时日志自动清空。点“清空并暂停”会清除本页内容并停止读取，手动刷新日志可恢复读取。已复制的内容由你保管。后台保存的当日摘要仍可从“任务记录 → 查看结果”读取，删除摘要请使用“删除所选”。</p></li>
+              </ol>
               <p class="guide-note">GitHub Actions 的原始日志仍按 GitHub 自己的规则保留，不属于网页缓存。重新选择失败任务会重新请求 GitHub，而不是恢复本地历史日志。接口尚未开放、日志太大或浏览器阻止跨域读取时，可使用 GitHub 原始日志链接。读取方式见 <a href="https://docs.github.com/en/rest/actions/workflow-jobs#download-job-logs-for-a-workflow-run" target="_blank" rel="noreferrer">GitHub 官方任务日志接口 ↗</a>。</p>
             </section>
 
@@ -286,12 +291,12 @@ configuration = "Release"</code></pre></div>
                 <details><summary>403：没有权限，或请求额度用完</summary><p>检查令牌是否选中了你自己的构建仓库，Actions 是否为 Read and write；网页上传还需要 Contents 的 Read and write。组织仓库还可能需要管理员批准。如果 GitHub 提示 API 请求额度耗尽，等额度恢复后再试。</p></details>
                 <details><summary>404：找不到仓库或工作流</summary><p>确认填写的是你自己的“用户名/仓库名”，所选分支中存在 .github/workflows/build.yml。不要填写工具作者的仓库，也不要把未解压的初始化 ZIP 当成已安装的工作流。私有仓库授权不正确时也可能返回 404。请检查令牌授权的账号和仓库。</p></details>
                 <details><summary>提示找不到 Theos 工程，或发现多个 Makefile</summary><p>检查上传的是解压后的完整工程，Makefile 包含 Theos 编译配置。单工程可自动识别；多个工程时，在网页填写具体源码目录，或在 iosforge.toml 的 [theos].project_dir 中指定（只在未选源码目录时使用）。带 # 的行不会生效。网页上传会解压 ZIP；直接提交到仓库的 ZIP 不会自动解压。</p></details>
-                <details><summary>DEB / DYLIB 插件失败，或出现 clang / linker 错误</summary><p>在运行日志选择“构建日志（全部任务）”或失败的插件任务，再点“只看错误”。任务被自动清理后，当天可从“任务记录 → 查看结果”读取精简报错，最多保留 20 次；第二天重新读取时不再显示。私有摘要只保存在对应私有仓库。若出现 framework 'Preferences' not found，请更新环境：新版插件明确使用 Theos patched SDK，避免 latest 选择缺少私有框架的普通 Xcode SDK。找到首个实际错误后，可点“复制给 AI”。</p></details>
+                <details><summary>DEB / DYLIB 插件失败，或出现 clang / linker 错误</summary><p>点“任务记录 → 查看日志”，在“运行日志”选择失败的插件任务，再点“只看错误”。若报错涉及多个新 DEB，请按候选文件名称确认目标，在“源码目录”中指定单个 Theos 子工程。若提示 control 换行错误，改为 LF 后重新上传。若出现 framework 'Preferences' not found，请更新构建环境以使用 Theos patched SDK。</p><p>原始任务已清理时，点“任务记录 → 查看结果”。当日最多保留 20 次精简结果，次日重新读取时不再显示。私有摘要只保存在对应私有仓库。</p></details>
                 <details><summary>IPA 提示 No signing certificate / No profiles</summary><p>如果你要给巨魔或自签工具使用，确认选择了“无证书编译”，GitHub 参数为 ipa_signing = unsigned；不需要填写导出配置。如果仍出现签名错误，检查项目自定义脚本是否额外调用 codesign 或签名服务。若选择的是“证书导出”，则需要检查证书、描述文件、团队和 Bundle ID 是否匹配，并确保在本次云端环境中导入。仅上传 ExportOptions.plist 不会安装证书。</p></details>
                 <details><summary>拿到 unsigned.ipa 后，为什么点一下不能直接安装？</summary><p>unsigned 表示没有 Apple 签名，不是万能免签安装包。兼容且已经安装巨魔的设备可交给 TrollStore 处理；其他用户需要先在自己的签名工具里签名。特殊权限、应用扩展、系统版本与依赖也可能影响安装或启动，详见第七节。</p></details>
                 <details><summary>已经成功了，为什么没有文件？</summary><p>确认运行的是 GitHub Actions 编译流程。没有配置插件源码时，自动推送触发的检查可能成功跳过编译，所以没有产物；Publish iOSForge Web 的成功也不表示插件编译成功。手动选择正确产物后再运行，并查看该次日志。</p></details>
                 <details><summary>修改源码后，为什么没有自动编译？</summary><p>确认源码提交到了 main，而且 Actions 已启用。仅修改网页、说明文档、现成 IPA/deb/dylib 不会触发原生编译。网页上传会跳过推送自动构建，再明确启动所选类型，避免重复编译。若上传后启动失败，可在工作台刷新记录确认后重试。通过 Git 客户端上传后在 Actions 找 GitHub Actions；没有可识别工程时只会完成检查，不会产生文件。多个工程或方案会明确报出选择要求。</p></details>
-                <details><summary>怎么检查云端环境本身？</summary><p>打开仓库 Actions → Check build environment → Run workflow。它会在临时云端目录真实编译一个原生应用与插件，检查无证书 IPA、CocoaPods、Swift Package、arm64/arm64e dylib 和 rootless deb；结束后删除临时探针。它不会往仓库添加示例工程，也不代表你的源码已经验证通过。</p></details>
+                <details><summary>怎么检查云端环境本身？</summary><p>打开仓库 Actions → Check build environment → Run workflow。它会用临时工程检查无证书 IPA、CocoaPods、Swift Package、arm64/arm64e DYLIB 和 rootless DEB。展开“Build disposable probes”，查找“PASS build-deb”和“PASS build-dylib”。每项分别检查正常打包和故意制造编译错误时的报错提取。临时文件不会发布到下载目录。自己的项目仍需单独构建。</p></details>
                 <details><summary>页面一直排队、显示刷新中断，或者下载按钮没反应</summary><p>先刷新全部任务记录并选择对应的编译任务，确认是否仍在运行；也可点 GitHub 日志链接。排队取决于 GitHub 的可用环境；刷新中断可能是网络问题。不要连续提交同一分支的新任务。下载会直接打开仓库 <code>sources/Download</code> 中的真实文件：如果没有开始，查看浏览器是否拦截新标签页，并确认 GitHub 已登录正确账号；也可在仓库里进入对应文件手动下载。</p></details>
               </div>
             </section>

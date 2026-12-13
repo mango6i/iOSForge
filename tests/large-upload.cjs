@@ -86,7 +86,11 @@ async function main() {
       if (url.includes('/git/ref/heads/')) return { object: { sha: manyHead } };
       if (url.endsWith('/git/commits/original')) return { tree: { sha: 'tree' } };
       if (url.includes('?recursive=1')) return { tree: [] };
-      if (url.endsWith('/git/blobs')) { blobCount++; return { sha: String(blobCount) }; }
+      if (url.endsWith('/git/blobs')) {
+        blobCount++;
+        const bytes = Buffer.from(JSON.parse(options.body).content, 'base64');
+        return { sha: createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') };
+      }
       if (url.endsWith('/git/trees')) return { sha: 'tree2' };
       if (url.endsWith('/git/commits')) return { sha: 'commit2' };
       if (options.method === 'PATCH') { manyHead = JSON.parse(options.body).sha; return {}; }

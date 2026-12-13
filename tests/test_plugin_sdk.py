@@ -3,12 +3,77 @@ from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
-from iosforge.plugin import patched_sdk, _build_package
+from iosforge.plugin import patched_sdk, _build_package, _copy_outputs
 from iosforge.process import BuildError
 from iosforge.discovery import candidates
 
 
 class PatchedSDKTests(unittest.TestCase):
+    def test_only_one_new_nonempty_package_is_accepted(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "Makefile").touch()
+            packages = root / "packages"
+            packages.mkdir()
+            (packages / "older.deb").write_bytes(b"old")
+            manifest = SimpleNamespace(theos_project_dir=root, theos_root=root, minimum_ios="15.0",
+                                       theos_archs=("arm64",), package_scheme="rootless")
+            with patch("iosforge.plugin.patched_sdk", return_value=("16.5", root)), \
+                 patch("iosforge.plugin.shutil.which", return_value="gmake"), \
+                 patch("iosforge.plugin.run") as run:
+                with self.assertRaisesRegex(BuildError, "新的 .deb"):
+                    _build_package(manifest)
+                run.side_effect = lambda *args, **kw: (packages / "empty.deb").touch()
+                with self.assertRaisesRegex(BuildError, "为空"):
+                    _build_package(manifest)
+
+                def mixed(*args, **kwargs):
+                    for name in ("A.deb", "B.deb"):
+                        (packages / name).write_bytes(b"new")
+
+                run.side_effect = mixed
+                with self.assertRaisesRegex(BuildError, "A.deb.*B.deb"):
+                    _build_package(manifest)
+
+    def test_copy_errors_do_not_overwrite_previous_outputs(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / "dist"
+            out.mkdir()
+            files = [root / "Current.deb", root / "Plugin.dylib"]
+            for path in files:
+                path.write_bytes(b"new")
+                (out / path.name).write_bytes(b"old")
+
+            def copy(source, destination):
+                destination.write_bytes(b"partial")
+                if source.suffix == ".dylib":
+                    raise OSError("disk full")
+
+            with patch("iosforge.plugin.shutil.copy2", side_effect=copy):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    _copy_outputs(files, out)
+            self.assertEqual(sorted(p.read_bytes() for p in out.iterdir()), [b"old", b"old"])
+            import os
+            replace = os.replace
+
+            def locked(source, destination):
+                if destination.suffix == ".dylib":
+                    raise PermissionError("locked")
+                replace(source, destination)
+
+            with patch("iosforge.plugin.os.replace", side_effect=locked):
+                with self.assertRaisesRegex(PermissionError, "locked"):
+                    _copy_outputs(files, out)
+                self.assertEqual(sorted(p.read_bytes() for p in out.iterdir()), [b"old", b"old"])
+                (out / files[0].name).unlink()
+                with self.assertRaisesRegex(PermissionError, "locked"):
+                    _copy_outputs(files, out)
+                self.assertEqual([p.name for p in out.iterdir()], ["Plugin.dylib"])
+            with self.assertRaisesRegex(BuildError, "同名"):
+                _copy_outputs([files[1], root / "plugin.dylib"], out)
+            self.assertEqual([p.read_bytes() for p in _copy_outputs(files, out)], [b"new", b"new"])
+
     def test_preference_subproject_belongs_to_theos_parent(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

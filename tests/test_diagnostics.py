@@ -44,6 +44,56 @@ class Api:
 
 
 class DiagnosticsTests(unittest.TestCase):
+    def test_first_compiler_failure_survives_long_download_and_make_tail(self):
+        api = Api()
+        root = "Tweak.xm:23:7: fatal error: 'Missing.h' file not found"
+        tail = "make[2]: *** [package] Error 2"
+        raw = ("Build: preparing\n" * 6000 + "\x1b[31m" + root + "\x1b[0m\n"
+               + '{"password": "fixture with spaces"}\n' + "more build output\n" * 30000
+               + "make: *** packaging failed\n" * 1600 + tail)
+        with patch.object(d, "build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(raw.encode())
+            value = d.collect(api, "main", 90, 2)
+        detail = value["jobs"][0]["text"]
+        self.assertIn(root, detail)
+        self.assertIn(tail, detail)
+        self.assertNotIn("fixture with spaces", detail)
+        self.assertNotIn("\x1b", detail)
+        self.assertLessEqual(len(detail), 16000)
+
+    def test_private_key_masking_happens_before_clipping(self):
+        api = Api()
+        raw = ("-----BEGIN PRIVATE KEY-----\n" + "private-data\n" * 35000
+               + "-----END PRIVATE KEY-----\nld: library not found\n")
+        with patch.object(d, "build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(raw.encode())
+            detail = d.read_job_log(api, 10)
+        self.assertNotIn("private-data", detail)
+        self.assertIn("ld: library not found", detail)
+
+    @patch.object(d.time, "sleep")
+    def test_empty_log_retries_and_clears_notice(self, sleep):
+        bodies = iter(["", "  \n", "error: plugin failure"])
+        job = d.collect(Api(), "main", 90, 2, lambda *_: next(bodies))["jobs"][0]
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(job["notice"], "")
+        self.assertIn("plugin failure", job["text"])
+
+    def test_download_cap_is_reported_only_if_content_was_omitted(self):
+        with patch.object(d, "MAX_READ", 64), patch.object(d, "build_opener") as opener:
+            for size in (64, 65):
+                opener.return_value.open.return_value = io.BytesIO(b"x" * size)
+                job = d.collect(Api(), "main", 90, 2)["jobs"][0]
+                self.assertEqual(bool(job["notice"]), size > 64)
+
+    def test_diagnostics_cannot_replace_a_newer_attempt_or_another_commit(self):
+        for change in ({"diagnostics": {"attempt": 3}}, {"source_head_sha": "b" * 40}):
+            api = Api()
+            api.manifest.update(change)
+            with self.assertRaises(RuntimeError):
+                d.save(api, "main", 90, {"attempt": 2, "head_sha": "a" * 40, "jobs": []})
+            self.assertFalse(any(method == "PUT" for method, _, _ in api.calls))
+
     def test_actual_theos_errors_and_secret_redaction(self):
         api = Api()
         raw = "\x1b[31mTweak.xm:12: error: unknown type\n  BadType value;\nmake[2]: *** [obj/Tweak.o] Error 1\n" + api.token + "\npassword=hidden"

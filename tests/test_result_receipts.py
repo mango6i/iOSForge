@@ -56,6 +56,20 @@ class ResultReceipts(unittest.TestCase):
         self.assertIn("Preferences", text)
         self.assertIn("clang: error", text)
 
+    def test_long_receipt_and_notification_keep_compiler_error_and_final_status(self):
+        run, manifest = self.fixture()
+        detail = manifest["diagnostics"]["jobs"][0]
+        detail["text"] = ("warning: previous output\n" * 300 + "File.m:9: fatal error: header missing\n"
+                          + "make: *** packaging failed\n" * 300 + "gmake[1]: *** Error 2")
+        detail["notice"] = "Only part of the log was available"
+        receipt = c.build_result_receipt("owner/Private", run, manifest)["diagnostic_jobs"][0]
+        self.assertLessEqual(len(receipt["text"]), 6000)
+        body = c.build_notification_body("owner", {"delete_failed_runs": True}, run, manifest)
+        for text in (receipt["text"], body):
+            self.assertIn("File.m:9: fatal error: header missing", text)
+            self.assertIn("gmake[1]: *** Error 2", text)
+        self.assertIn(detail["notice"], body)
+
     def test_receipt_is_saved_atomically_with_manifest_deletion(self):
         run, manifest = self.fixture()
         path = '.github/iosforge-runs/8.json'
