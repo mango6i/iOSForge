@@ -61,16 +61,19 @@ def version_id(files: dict[str, str]) -> str:
 
 
 def update_notice(target, local, commit: str, version: str) -> None:
-    """Notify the owner only on an opted-in, completed sync in this repository."""
-    if UPDATE_SETTINGS not in local:
-        return
+    """Notify on completed changes by default, respecting this repository's preference."""
     try:
-        settings = json.loads(target.blob(local[UPDATE_SETTINGS]))
         repo_id = os.environ.get("GITHUB_REPOSITORY_ID", "")
-        if (not isinstance(settings, dict) or settings.get("version") != 1
-                or settings.get("notify_via_github") is not True or not repo_id.isdecimal()
-                or str(settings.get("repository_id")) != repo_id):
+        if not repo_id.isdecimal():
             return
+        # Only an absent file means default-on. Never override a saved opt-out
+        # or rely on an unreadable preference or one copied from another repo.
+        if UPDATE_SETTINGS in local:
+            settings = json.loads(target.blob(local[UPDATE_SETTINGS]))
+            if (not isinstance(settings, dict) or settings.get("version") != 1
+                    or settings.get("notify_via_github") is not True
+                    or str(settings.get("repository_id")) != repo_id):
+                return
         owner = target.repository.split("/")[0]
         if not re.fullmatch(r"[a-zA-Z0-9-]{1,39}", owner) or not re.fullmatch(r"[0-9a-f]{40}", commit):
             raise ValueError("Invalid update identity")

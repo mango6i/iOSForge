@@ -33,17 +33,35 @@ class DocumentationUpdates(unittest.TestCase):
         changes, _ = updater.plan(older_filtered, latest, {'iosforge/cli.py': b'new tool'}, {'iosforge/cli.py': b'new tool', updater.DOCUMENTATION: b'guide'}, False)
         self.assertEqual(changes, {updater.DOCUMENTATION: b'guide'})
 
-    def test_notification_opt_in_is_scoped_and_uses_the_actions_bot(self):
+    def test_notification_defaults_on_without_writing_settings(self):
+        target = MagicMock(repository="owner/build")
+        sha = "b" * 40
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "fake-bot", "GITHUB_REPOSITORY_ID": "81"}), patch.object(updater, "Api") as bot:
+            updater.update_notice(target, {}, sha, "new")
+            target.blob.assert_not_called()
+            target.call.assert_not_called()
+            bot.assert_called_once_with("owner/build", "fake-bot")
+            bot.return_value.call.assert_called_once()
+            method, path, data = bot.return_value.call.call_args.args
+            self.assertEqual((method, path), ("POST", f"/commits/{sha}/comments"))
+            self.assertIn("@owner ", data["body"])
+            bot.reset_mock()
+            os.environ["GITHUB_REPOSITORY_ID"] = ""
+            updater.update_notice(target, {}, sha, "new")
+            bot.assert_not_called()
+
+    def test_notification_preference_is_scoped_and_uses_the_actions_bot(self):
         target = MagicMock(repository="owner/build")
         local = {updater.UPDATE_SETTINGS: {"sha": "settings"}}
         sha = "a" * 40
         with patch.dict(os.environ, {"GITHUB_TOKEN": "fake-bot", "GITHUB_REPOSITORY_ID": "81"}), patch.object(updater, "Api") as bot:
-            updater.update_notice(target, {}, sha, "abc")
-            target.blob.assert_not_called()
             for setting in ({}, {"version": 1, "repository_id": 81, "notify_via_github": False},
+                            {"version": 1, "repository_id": 81, "notify_via_github": "false"},
                             {"version": 1, "repository_id": 33, "notify_via_github": True}):
                 target.blob.return_value = json.dumps(setting).encode()
                 updater.update_notice(target, local, sha, "abc")
+            target.blob.return_value = b"invalid"
+            updater.update_notice(target, local, sha, "abc")
             bot.assert_not_called()
             target.blob.return_value = b'{"version":1,"repository_id":81,"notify_via_github":true}'
             updater.update_notice(target, local, sha, "abc")

@@ -1864,10 +1864,10 @@ function createUpdateCenter(tools) {
   async function readConfig(scope) {
     let file;
     try { file = await request(scope, configPath + "?ref=" + encodeURIComponent(scope.branch)); }
-    catch (e) { if (e.status === 404) return { mail: false }; throw e; }
+    catch (e) { if (e.status === 404) return { mail: true }; throw e; }
     const config = JSON.parse(decodeGitHubText(file.content));
     if (config.version !== 1 || !file.sha || typeof config.notify_via_github !== "boolean") throw new Error("无法识别原有通知设置。");
-    return { mail: config.repository_id === scope.id && config.notify_via_github, sha: file.sha, config };
+    return { mail: String(config.repository_id) === String(scope.id) && config.notify_via_github, sha: file.sha, config };
   }
   function lock() {
     const blocked = checking || saving || !!pending || state.busy || state.cleanupBusy || !active(target);

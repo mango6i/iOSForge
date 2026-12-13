@@ -5,6 +5,17 @@ const targetCode = source.slice(source.indexOf('function privateTargetKey('), so
 const consentCode = source.slice(source.indexOf('function rememberedUploadConsent('), source.indexOf('function updateUploadConsentMemory('));
 
 async function main() {
+  const configContext = vm.createContext({ configPath: '/config', decodeGitHubText: x => x });
+  vm.runInContext(source.slice(source.indexOf('async function readConfig(scope)'), source.indexOf('function lock()', source.indexOf('async function readConfig(scope)'))), configContext);
+  const checkMail = () => configContext.readConfig({ id: 7, branch: 'main' });
+  configContext.request = async () => { throw Object.assign(new Error('not found'), { status: 404 }); };
+  assert.equal((await checkMail()).mail, true, 'Missing settings default to notifications on');
+  configContext.request = async () => { throw Object.assign(new Error('denied'), { status: 403 }); };
+  await assert.rejects(checkMail(), /denied/);
+  for (const [id, value, expected] of [[7, false, false], [7, true, true], ['7', true, true], [8, true, false]]) {
+    configContext.request = async () => ({ sha: 'saved', content: JSON.stringify({ version: 1, repository_id: id, notify_via_github: value }) });
+    assert.equal((await checkMail()).mail, expected, 'Use only this repository’s saved preference');
+  }
   const state = { token: 'fixture-only-token', repo: { owner: 'owner', name: 'PrivateBuild' }, branch: 'main', workspace: { id: 7, private: true } };
   let repository = { id: 7, full_name: 'owner/PrivateBuild', private: true, owner: { login: 'owner', type: 'User' } }, reads = 0;
   const writes = [];
