@@ -7,8 +7,8 @@
   <meta name="description" content="iOSForge 新手使用指南：一步步上传源码、配置 iOS 15+ 工程、获取 Token、编译和下载 dylib、deb 或 IPA。" />
   <title>使用指南 · iOSForge</title>
   <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="./styles.css?v=studio-fit-500-2" />
-  <script src="./host-context.js?v=own-repository-1" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=update-center-1" />
+  <script src="./host-context.js?v=update-center-1" defer></script>
   <script src="./guide.js?v=own-repository-1" defer></script>
 </head>
 <body>
@@ -304,9 +304,16 @@ configuration = "Release"</code></pre></div>
             <section class="guide-section" id="next-time">
               <span class="section-overline">NEXT TIME</span><h2>下次使用，留在这一个网页就好</h2>
               <ol class="guide-steps"><li><strong>粘贴有效 Token，核对仓库与分支。</strong><p>令牌不保存在网页，关闭页面后需要重新填写。</p></li><li><strong>新项目选“上传本地源码”；旧项目选“使用仓库源码”。</strong><p>旧项目填上 <code>sources/你的项目名称</code>。更新同一个项目可以再次上传并确认更新同名文件；想要干净版本时换一个新目录。</p></li><li><strong>选择产物并开始编译。</strong><p>IPA 默认无证书。用“任务记录”回看全部 Actions 状态，成品会按真实文件名直接进入 <code>sources/Download/</code>。</p></li><li><strong>下载留存，再选择清理范围。</strong><p>删产物只删一个真实文件；删任务记录只删 Actions 记录与日志；“删除这个项目”会删除所选项目全部源码，并清空共享的 <code>sources/Download</code> 成品目录。</p></li></ol>
-              <h3>自己的副本怎样跟随主仓库更新？</h3>
-              <p>新版完整副本和初始化包包含 <strong>Update iOSForge tools</strong> 工作流。副本所有者先在 Actions 中启用工作流；之后默认每小时检查主仓库的新版本，也可手动点击 Run workflow 立即检查。只同步工具代码，不带入作者的上传项目、成品、通知记录或个人清理设置。若你修改过同一份工具文件，更新会停止并提示冲突，不会覆盖修改。旧副本需要先导入一次新版更新器与发布基线。</p>
+              <h3 id="updates">怎样知道主仓库有更新？</h3>
+              <ol class="guide-steps">
+                <li><strong>点工作台右上角的“版本更新”。</strong><p>无需 Token 即可查看网页版本和发布时间。打开工作台或回到页面后，系统会在后台检查更新。红点提示有可用更新或已同步的新版本。点“主仓库详情”可查看对应提交。</p></li>
+                <li><strong>检查你自己的副本。</strong><p>填入 Token，选择目标仓库的默认分支，点击“检查我的仓库”。核对公开范围，再打开“版本更新”。完整副本会比较网页和构建工具，纯构建仓库只比较已安装的工具与指南。版本号按文件内容计算，上传工程和清理产物不会改变它。</p></li>
+                <li><strong>选择更新方式。</strong><p>“立即更新”只提交一次同步任务。自动更新已关闭时，会临时启用工作流，请等提交完成再离开。点击“同步记录”查看进度，完成后可点“检查更新”核对版本。“暂不更新”只在这个浏览器中忽略当前版本的红点。要暂停定时同步，请关闭“自动更新”。</p></li>
+                <li><strong>按需打开更新成功提醒。</strong><p>在自己的仓库开启后，工具更新成功时会在对应提交下 @ 仓库所有者。提醒在首次升级到新版更新器后生效。公开仓库的提交评论公开。要收邮件，请在 <a href="https://github.com/settings/notifications" target="_blank" rel="noreferrer">GitHub 通知设置 ↗</a> 中为 Participating and @mentions 启用 Email。实际投递由 GitHub 和邮箱决定。</p></li>
+              </ol>
+              <p>首次使用 Fork 时，先到自己的 Actions 页面允许工作流运行，再回工作台开启“自动更新”。启用后，<strong>Update iOSForge tools</strong> 计划每小时检查一次。未安装这个工作流或缺少版本清单的旧副本，请先备份并按<a href="https://github.com/mango6i/iOSForge/blob/main/docs/private-build.md" target="_blank" rel="noreferrer">完整教程 ↗</a>安装更新器。源码、成品、通知记录和个人清理设置保留在自己的仓库。工具文件存在本地改动时，同步会停止并列出冲突。</p>
               <p>普通工具代码更新使用 GitHub 自带令牌；涉及工作流文件的更新，需要在<strong>自己的仓库</strong>配置 <code>IOSFORGE_SYNC_TOKEN</code> Secret，给该仓库 Contents、Actions、Workflows 的读写权限。完整副本启用 GitHub Pages（GitHub Actions 来源）后，更新会请求重新发布自己的网页，默认仓库与分支也会对应自己的部署。共享主站会直接使用主站最新界面。检查时间可能被 GitHub 延迟，不是实时推送；电脑上的本地 Git 克隆仍需自行拉取更新。停用更新工作流即可退出自动更新。</p>
+              <p>电脑上的新版克隆可在仓库根目录运行 <code>python -m http.server 8767 --bind 127.0.0.1 --directory web</code>，打开 <a href="http://127.0.0.1:8767/" target="_blank" rel="noreferrer">本地工作台 ↗</a> 查看网页版本差异。本地改动也会造成差异。先保存本地改动，再从已配置的远程分支拉取更新。工作台不会自动改写本地 Git 文件。</p>
               <p>你也可以把完整源码交给协作助手协助整理和配置。原生工程以外的特殊依赖，仍应按照项目自己的说明准备；网页不会把缺失的工程文件凭空补齐。</p>
               <a class="guide-start-button" href="./">我准备好了，去编译工作台<svg class="icon"><use href="#i-arrow"/></svg></a>
               <p class="guide-note">第三方解压组件：fflate 0.8.2（MIT），已随网站提供，不从第三方 CDN 加载。</p>

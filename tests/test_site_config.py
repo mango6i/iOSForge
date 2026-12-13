@@ -1,8 +1,10 @@
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / ".github/scripts/site_config.py"
@@ -12,6 +14,32 @@ SPEC.loader.exec_module(site)
 
 
 class AssetStampTests(unittest.TestCase):
+    def test_only_public_upstream_exposes_release_data_and_explicit_notes(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            web = root / "web"
+            web.mkdir()
+            (root / ".github").mkdir()
+            fields = {"version": 1, "upstream": "mango6i/iOSForge", "profile": "full",
+                      "files": {"web/app.js": "a" * 64}, "documentation": {}, "custom": "not public"}
+            (root / ".github/iosforge-release.json").write_text(json.dumps(fields), encoding="utf-8")
+            page = web / "index.html"
+            page.write_text('<meta name="iosforge-web" content="local">', encoding="utf-8")
+            feed = web / "updates.json"
+            with patch.object(site.subprocess, "check_output") as git:
+                site.write_update_info(root, "owner/build")
+                git.assert_not_called()
+                self.assertFalse(feed.exists())
+                expected = hashlib.sha256(("web/app.js:" + "a" * 64 + "\n").encode()).hexdigest()[:12]
+                self.assertIn(expected, page.read_text(encoding="utf-8"))
+                git.return_value = "2026-12-13T08:00:00+08:00 " + "b" * 40 + "\nsubject\n\niOSForge: 测试更新\nignored"
+                site.write_update_info(root, "mango6i/iOSForge")
+            public = json.loads(feed.read_bytes())
+            self.assertEqual(public["published_at"], "2026-12-13T00:00:00+00:00")
+            self.assertEqual(public["notes"], ["测试更新"])
+            self.assertNotIn("custom", public)
+            self.assertEqual(public["commit"], "b" * 40)
+
     def test_versions_track_contents_on_both_pages(self):
         with TemporaryDirectory() as folder:
             web = Path(folder)

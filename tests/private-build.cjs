@@ -19,6 +19,12 @@ async function main() {
     await c.githubOnce('/repos/owner/PrivateBuild' + path, { method: 'POST', body: '{}' });
   }
   assert.equal(writes.length, 6); assert.equal(reads, 6, 'Every private write gets a fresh visibility read');
+  repository.default_branch = 'different';
+  for (const path of ['/actions/workflows/upstream-sync.yml/dispatches', '/contents/.github/iosforge-updates.json']) {
+    await assert.rejects(c.githubOnce('/repos/owner/PrivateBuild' + path, { method: 'PUT' }), /默认分支/);
+  }
+  repository.default_branch = 'main';
+  assert.equal(writes.length, 6, 'Changed default branch blocks both update operations');
   state.workspace.private = false; repository.private = false;
   await c.githubOnce('/repos/owner/PrivateBuild/git/blobs', { method: 'POST', body: '{}' });
   assert.equal(writes.length, 7, 'An explicitly verified public target can receive its own writes');

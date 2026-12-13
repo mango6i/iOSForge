@@ -6,8 +6,8 @@
     ".github/actions/setup-ios/action.yml": "a335cdec224c7e312d888b12e9c3e23f77561113bbe110a17ea66f624242621d",
     ".github/scripts/cleanup.py": "e6de4687510e6d4309db93891116ccb38fc65c1c6644b704f12c6c196e441911",
     ".github/scripts/publish_outputs.py": "beb2779b9510db7f777d96a1f263a2f737bea61fb20c36f1aac30b16d9ec51e4",
-    ".github/scripts/site_config.py": "5de4a704759a141ed776a94ae4f55db35ba658a7e55324ed1136ecccfb3366f5",
-    ".github/scripts/sync_upstream.py": "af1ba18696a85eaeae2b3ff318fea245db43be140814c8c4c9154140f564ac94",
+    ".github/scripts/site_config.py": "ef8fcabaa9b234843b6ed84153f8795e996fd6ae76e47432a4d629619f5dcac9",
+    ".github/scripts/sync_upstream.py": "24fbd6312470afd380092e3efda8d2af2b6a90cf79ace3bc944bac3a706cda3b",
     ".github/workflows/build.yml": "2fabcc20d6179a573f8f2cc63becea360677156b34661f2417f26472c9485882",
     ".github/workflows/cleanup.yml": "20b61b1db937b89ea3bdb9f2218819df1f2e67d84b445704063b124c118d480d",
     ".github/workflows/environment.yml": "f45e4328072f7baaf96968a488f42300564bfab5fce06f02d07c064083139724",
@@ -31,19 +31,19 @@
     "pyproject.toml": "af80275f5c75b2b18aa0bb079ba6eb35191567c185eae45e5a101736aaa13b2e",
     "scripts/make_release.py": "247b60d607a025a0dcc922faed99c557df10308f7a85871be1c7c2a20543e1fc",
     "scripts/make_starter.py": "3145e3dedf06942f6a682a248a1908daebab34929281063e45bfa05a105f1ff6",
-    "web/app.js": "d2b6ef6a59e0c04e1a2d61f2284528603436888a3adec9e3574b1bb476b42eba",
+    "web/app.js": "b7a931315a05fe2628cf22ffa99974b7c23ff38073aa0dff645e725c62aa5f27",
     "web/build-logs.js": "96f6644ed1278e4f5c1f52cdfc372dfd2a0734ce743b06956670cbad59831ea5",
     "web/favicon.svg": "f0cdf3f14a17132759bd0682b672f07eb4d97f7710fd1a0af47121e42be2aa83",
-    "web/guide.html": "6d6064ef8d1cecac2217be422309c28c5a826732703fbbc7364d51c7ac57d496",
+    "web/guide.html": "3747beb91daa9475de58d70e8ca618ce7e56fd379e72297f126ddef5f109a35a",
     "web/guide.js": "d03f9a226bd992af8f34f4223a50660bdc2b22e8e4f1f0d1ba59d944ec89ced7",
-    "web/host-context.js": "6a16646ca115c8096666ffa2895f260fccd364a54e6c381ffbdc496f698a431e",
-    "web/index.html": "6d2379adf89daf845c5688c45ba39306802ff0abfcfc15974b1a411fa3dc5147",
+    "web/host-context.js": "52decc3d4c62e53b38dfbf0d2d59d406277fa0a0a03f8007b7cce38f9f9aa9cf",
+    "web/index.html": "c28048ec9c53c94b4d826d81c542ac4fc8d291d33666dacf3d5e252d8ee4186f",
     "web/source-upload.js": "9cf541b7b95a11671cebefcd5042490d6f236018409bbc7d0b5ef087ee65314f",
-    "web/styles.css": "e26a08ee22da3445a3e4638d0863eeb93dafa1ef6d46a07d77e206dcce3e3601",
+    "web/styles.css": "c6d05d6eacfd76e67db43f2573b87be25f2a33640957ab01a9ac14f9457ae2eb",
     "web/vendor/fflate-0.8.2.js": "e05ff56381f2e5cb2b1054d45e5bf06f6e119313dc71e193df2fdd15eebe0a57",
     "web/vendor/fflate-LICENSE.txt": "370679c457d36555127bbcefe8f57361f7852f04df0f2329a065f566f26f0d76"
   },
   "documentation": {
-    "docs/private-build.md": "b2d06446086ab6d7978d81218336cbeb1755c4ef393bcfd8599cc1a292fc4600"
+    "docs/private-build.md": "4b0c7c3fe0e152210472a7648040347db3cebf86d8293b5248995214ad009d30"
   }
 }

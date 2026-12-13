@@ -30,7 +30,81 @@ async function fixture(repositories, { deny = [], network = [], changedVisibilit
   assert(!JSON.stringify(result).includes('fixture-only-token'));
   return { result, calls };
 }
+async function versionCenter() {
+  const { publicRelease, compareVersions, dispatchUpdate, localWebVersion } = require('../web/host-context.js');
+  const hashes = {};
+  const readLocal = async (url, options) => {
+    const u = new URL(url);
+    assert.equal(u.origin, 'http://localhost:8767');
+    assert.equal(options.credentials, 'omit');
+    assert(!u.search);
+    const text = require('node:fs').readFileSync(require('node:path').join(__dirname, '../web', u.pathname), 'utf8');
+    hashes['web' + u.pathname] = require('node:crypto').createHash('sha256').update(text.replace(/\r\n/g, '\n').replace(/\n+$/, '') + '\n').digest('hex');
+    return { ok: true, text: async () => text };
+  };
+  const stamp = await localWebVersion('http://localhost:8767/index.html?repo=private', readLocal);
+  const marker = require('../.github/iosforge-release.json');
+  assert.deepEqual(Object.keys(hashes).sort(), Object.keys(marker.files).filter(name => name.startsWith('web/')).sort());
+  assert.equal(stamp, (await compareVersions(null, { ...marker, files: { ...marker.files, ...hashes } })).web);
+  assert.equal(await localWebVersion('https://external.example/index.html', readLocal), null);
+  const flow = '.github/workflows/upstream-sync.yml';
+  const full = { version: 1, upstream: 'mango6i/iOSForge', profile: 'full', commit: 'f'.repeat(40),
+    published_at: '2026-12-13T00:00:00Z', files: { [flow]: 'a'.repeat(64), '.github/workflows/build.yml': 'b'.repeat(64),
+      'web/app.js': 'c'.repeat(64), '.github/workflows/pages.yml': 'd'.repeat(64), 'iosforge/cli.py': 'e'.repeat(64) },
+    documentation: { 'docs/private-build.md': '0'.repeat(64) } };
+  const build = { ...full, profile: 'build-only', files: { [flow]: full.files[flow],
+      'iosforge/cli.py': full.files['iosforge/cli.py'], '.github/workflows/build.yml': full.files['.github/workflows/build.yml'] } };
+  const published = await publicRelease(async (url, options) => {
+    assert.equal(url, 'https://mango6i.github.io/iOSForge/updates.json');
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.referrerPolicy, 'no-referrer');
+    assert.equal(options.redirect, 'error');
+    assert(!options.headers);
+    return { ok: true, json: async () => full };
+  });
+  const view = await compareVersions(build, published);
+  assert.equal(view.from, view.to);
+  assert.equal(view.changed.length, 0);
+  assert.match(view.web, /^[0-9a-f]{12}$/);
+  const webChange = { ...full, files: { ...full.files, 'web/app.js': '9'.repeat(64) } };
+  assert.deepEqual((await compareVersions(build, webChange)).changed, []);
+  assert.deepEqual((await compareVersions(full, webChange)).changed, ['web/app.js']);
+  assert.deepEqual((await compareVersions(build, { ...full, documentation: {} })).changed, ['docs/private-build.md']);
+  await assert.rejects(compareVersions(build, { ...full, upstream: 'someone/other' }));
+  await assert.rejects(compareVersions(build, { ...full, files: { ...full.files, 'sources/Private': '1'.repeat(64) } }));
+  await assert.rejects(compareVersions(build, { ...full, documentation: { 'web/app.js': '1'.repeat(64) } }));
+  await assert.rejects(publicRelease(async () => ({ ok: false })));
+  const path = '/actions/workflows/upstream-sync.yml';
+  for (const active of [false, true]) for (const dropped of [false, true]) {
+    const calls = [];
+    const result = dispatchUpdate(async (url, request) => {
+      calls.push(url.slice(path.length));
+      if (url.endsWith('/dispatches')) {
+        assert.equal(request.method, 'POST');
+        assert.deepEqual(JSON.parse(request.body), { ref: 'release/main' });
+        if (dropped) throw Error('network');
+        return { workflow_run_id: 101 };
+      }
+      assert.equal(request.method, 'PUT');
+    }, path, 'release/main', active);
+    if (dropped) await assert.rejects(result, /network/);
+    else assert.equal(await result, 101);
+    assert.deepEqual(calls, active ? ['/dispatches'] : ['/enable', '/dispatches', '/disable']);
+  }
+  await assert.rejects(dispatchUpdate(async url => {
+    if (url.endsWith('/disable')) throw Error('denied');
+  }, path, 'main', false), /恢复关闭/);
+  const interrupted = [];
+  await assert.rejects(dispatchUpdate(async url => {
+    interrupted.push(url.slice(path.length));
+    if (url.endsWith('/enable')) throw Object.assign(Error('interrupted'), { uncertain: true });
+  }, path, 'main', false), /interrupted/);
+  assert.deepEqual(interrupted, ['/enable', '/disable']);
+  console.log('PASS public feed privacy, release profiles, file-level changes, manual sync, no repeated dispatch and restore on error');
+}
+
 async function main() {
+  await versionCenter();
   const publicRepo = repo(1, 'iOSForge', false), privateRepo = repo(2, 'iOSForge-PrivateBuild');
   assert.equal((await fixture([publicRepo])).result.repositories[0].private, false, 'Public-scoped token stays in its public project');
   assert.equal((await fixture([privateRepo])).result.repositories[0].private, true, 'Private-scoped token stays private');

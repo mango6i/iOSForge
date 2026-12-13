@@ -197,6 +197,10 @@ async function githubOnce(path, options = {}) {
     // Recheck immediately before each write, including blobs uploaded in parallel.
     // A visibility change or a failed read must never fall back to public upload.
     const repository = await githubOnce(base);
+    if ((path.startsWith(base + "/actions/workflows/upstream-sync.yml/") || path === base + "/contents/.github/iosforge-updates.json")
+        && (repository.default_branch !== branch || expected.toLowerCase() === "mango6i/iosforge")) {
+      throw new Error("同步只能在副本的默认分支上操作，请重新检查仓库。");
+    }
     if (repository.private !== expectedPrivate || repository.full_name?.toLowerCase() !== expected.toLowerCase() || !Number.isSafeInteger(repository.id)
       || repository.owner?.type !== "User" || repository.owner?.login?.toLowerCase() !== state.repo?.owner.toLowerCase()
       || repository.archived || repository.disabled || repository.permissions?.push === false
@@ -395,6 +399,7 @@ function resetCleanupSettings(message = "独立于上传和编译，可随时设
 
 function updateCleanupControls() {
   const locked = state.cleanupBusy;
+  state.updates?.lock();
   $("#cleanup-settings").querySelectorAll("input, button").forEach(control => { control.disabled = locked; });
   if (!locked && cleanupUnitValue() === "immediate") $("#cleanup-value").disabled = true;
   try { $("#cleanup-retention-label").textContent = `成功任务保留：${cleanupRetentionLabel(cleanupMinutesFromControls())}`; }
@@ -457,6 +462,7 @@ function schedulePublicCleanupSettings() {
 
 function invalidateWorkspace() {
   state.workspace = null;
+  state.updates?.reset();
   const hadBuildView = state.runId || state.artifacts.length;
   state.runId = null;
   state.artifacts = [];
@@ -509,6 +515,7 @@ async function verifyWorkspace({ upload = false, fresh = false, requireBuild = t
   if (rememberedChanged || (previous && (previous.id !== repository.id || previous.private !== repository.private))) forgetUploadConsent();
   else if (uploadConsentInput.checked) rememberUploadConsent(visibility, repository.id);
   state.workspace = { id: repository.id, private: repository.private, login: user.login, repository, buildReady: !!workflow, checkedAt: Date.now() };
+  state.updates?.attach(repository, proof?.marker);
   if (repository.private) rememberPrivateTarget(repository);
   $("#workspace-status").dataset.visibility = repository.private ? "private" : "public";
   $("#workspace-status").textContent = `已核对 ${user.login} · ${repository.full_name} · ${repository.private ? "Private 私有（隐藏）" : "Public 公开"} · ${workflow ? "编译工作流已启用" : "仓库身份已确认"}。源码、日志、清理与产物均使用这个仓库。`;
@@ -566,6 +573,7 @@ function setStatus(kind, badge, title, copy, phase = kind) {
 
 function setBusy(busy, label = "构建处理中…") {
   state.busy = busy;
+  state.updates?.lock();
   submitButton.disabled = busy;
   $("#submit-label").textContent = busy ? label : uploadMode() ? "上传并编译" : "开始构建";
   form.setAttribute("aria-busy", String(busy));
@@ -1222,7 +1230,7 @@ $("#save-cleanup").addEventListener("click", async () => {
   let configSaved = false;
   try {
     const changed = !state.repo || repoBase(repo) !== repoBase() || state.branch !== branch;
-    if (changed || state.token !== token) state.workspace = null;
+    if (changed || state.token !== token) { state.workspace = null; state.updates?.reset(); }
     if (changed) {
       buildLogs?.close(); state.history = []; selectedRuns.clear(); historyPage = 0; historyHasMore = false;
       state.runId = null; state.artifacts = []; artifactList.hidden = true; runMeta.hidden = true;
@@ -1796,6 +1804,350 @@ function setupDesktopHelp() {
     });
   });
 }
+// Check signed-in build targets separately from the workbench's own deployment.
+function createUpdateCenter(tools) {
+  const dialog = $("#update-center"), launch = $("#open-updates");
+  if (!tools?.compareVersions || !dialog || !launch || !globalThis.location) return;
+  const q = name => $("#update-" + name);
+  const upstream = "mango6i/iosforge", workflow = "/actions/workflows/upstream-sync.yml";
+  const indexPath = "/contents/.github/iosforge-release.json", configPath = "/contents/.github/iosforge-updates.json";
+  let webStamp = $('meta[name="iosforge-web"]')?.content;
+  const local = webStamp === "local";
+  const localCheck = local ? tools.localWebVersion(globalThis.location.href).catch(() => null) : null;
+  const enableHint = " 单次更新会临时启用工作流，提交后恢复关闭。请保持页面打开。";
+  let generation = 0, target = null, view = null, controls = null, releaseRequest = null;
+  let checking = false, saving = false, lastCheck = 0, timer = null, pending = null;
+  function preference(key, value) {
+    try {
+      const name = "iosforge.updates." + key;
+      if (value !== undefined) globalThis.localStorage?.setItem(name, value);
+      return globalThis.localStorage?.getItem(name);
+    } catch { return null; }
+  }
+  function dot(show) {
+    launch.querySelector("i").hidden = !show;
+    launch.setAttribute("aria-label", show ? "版本更新，有新版本" : "版本更新");
+    launch.title = show ? "有新的 iOSForge 版本，点击查看" : "查看版本与更新设置";
+  }
+  function status(message, kind = "") {
+    q("status").textContent = message;
+    q("status").dataset.kind = kind;
+  }
+  function feedback(message = "", error = false) {
+    q("feedback").textContent = message;
+    q("feedback").hidden = !message;
+    q("feedback").dataset.kind = error ? "error" : "";
+  }
+  function active(scope) {
+    return !state.closed && target === scope && (!scope || (historyMatchesInputs() && state.workspace?.id === scope.id
+      && state.workspace.private === scope.private && state.workspace.repository.default_branch === scope.branch
+      && repoBase() === scope.base && state.token === scope.token));
+  }
+  function request(scope, path, options) {
+    if (!scope || !active(scope)) throw new Error("仓库或授权已变化，请重新核对。");
+    return github(scope.base + path, options);
+  }
+  function readIndex(scope) {
+    return request(scope, indexPath + "?ref=" + encodeURIComponent(scope.branch), {
+      headers: { Accept: "application/vnd.github.raw+json" },
+    });
+  }
+  function readWorkflow(scope) {
+    return request(scope, workflow).then(item => {
+      if (item.path !== ".github/workflows/upstream-sync.yml" || !Number.isSafeInteger(item.id)
+          || !["active", "disabled_manually", "disabled_inactivity", "disabled_fork"].includes(item.state)) {
+        throw new Error("同步工作流状态异常，请到 Actions 核对。");
+      }
+      return item;
+    });
+  }
+  async function readConfig(scope) {
+    let file;
+    try { file = await request(scope, configPath + "?ref=" + encodeURIComponent(scope.branch)); }
+    catch (e) { if (e.status === 404) return { mail: false }; throw e; }
+    const config = JSON.parse(decodeGitHubText(file.content));
+    if (config.version !== 1 || !file.sha || typeof config.notify_via_github !== "boolean") throw new Error("无法识别原有通知设置。");
+    return { mail: config.repository_id === scope.id && config.notify_via_github, sha: file.sha, config };
+  }
+  function lock() {
+    const blocked = checking || saving || !!pending || state.busy || state.cleanupBusy || !active(target);
+    q("auto").disabled = blocked || !controls?.flow;
+    q("mail").disabled = blocked || !controls?.config;
+    q("check").disabled = checking || saving || !!pending;
+    q("now").disabled = blocked || (view?.differs && !controls?.flow);
+    q("later").disabled = checking || saving || !!pending;
+  }
+  function showVersions(scope, versions, info) {
+    const workspace = scope && scope.name.toLowerCase() !== upstream;
+    const isSite = /^[a-f0-9]{12}$/.test(webStamp);
+    const webOld = isSite && webStamp !== versions.web;
+    const differs = !!workspace && versions.changed.length > 0;
+    const refresh = !differs && webOld && !(workspace && scope.branch !== state.branch);
+    const key = workspace && !refresh ? scope.id : "web";
+    const revision = workspace && !refresh ? versions.to : versions.web;
+    const previous = preference(key + ".seen");
+    const updated = previous && previous !== revision;
+    const badge = differs || refresh;
+    view = { ...versions, key, revision, refresh, differs };
+    const available = preference(key + ".later") !== revision;
+    dot(!dialog.open && (badge ? available : !!updated));
+    if ((!badge && !previous) || dialog.open) preference(key + ".seen", revision);
+    q("installed").textContent = workspace && !refresh ? "v" + versions.from : isSite ? "v" + webStamp : "未识别";
+    q("latest").textContent = "v" + revision;
+    status(differs ? "发现新版本" : refresh ? "工作台有更新" : !workspace && !isSite ? "主仓库最新版本" :
+      updated ? "已更新到最新版本" : "已是最新版本", badge ? "" : "current");
+    q("date").textContent = "发布时间 " + new Date(info.published_at).toLocaleString("zh-CN", { hour12: false });
+    q("details").href = "https://github.com/mango6i/iOSForge/commit/" + info.commit;
+    const notes = (Array.isArray(info.notes) ? info.notes : []).filter(line => typeof line === "string").slice(0, 6);
+    q("changes").replaceChildren(...notes.map(line => element("li", "", line.slice(0, 160))));
+    if (differs) {
+      const categories = new Map();
+      for (const path of versions.changed) {
+        const label = path.startsWith("web/") ? "网页" : path.startsWith("docs/") ? "指南" :
+          path.startsWith(".github/workflows/") ? "工作流" : "构建和维护工具";
+        categories.set(label, (categories.get(label) || 0) + 1);
+      }
+      const details = element("details", "");
+      details.append(element("summary", "", "本仓库待同步 · " + [...categories].map(([name, count]) => name + " " + count + " 项").join("，")));
+      details.append(element("p", "", versions.changed.join(" · ")));
+      const row = element("li", ""); row.append(details); q("changes").append(row);
+    } else if (!notes.length) q("changes").append(element("li", "", "本次发布的文件改动可在主仓库详情中查看。"));
+    q("now").hidden = !badge;
+    q("now").textContent = refresh ? "打开新版工作台" : "立即更新";
+    q("later").hidden = !badge;
+    q("options").hidden = !workspace || scope.branch !== state.branch;
+    if (workspace) {
+      const workflowChange = versions.changed.some(path => path.startsWith(".github/workflows/"));
+      q("note").textContent = (refresh ? "仓库工具已是最新版本。可在新标签页打开主站，当前页面和文件选择会保留。" :
+        scope.branch !== state.branch ? "更新只作用于默认分支。请切换到 " + scope.branch + " 并重新核验。" :
+        "仅同步工具和指南。遇到本地修改会停止，保留源码、成品及清理规则。")
+        + (workflowChange ? " 工作流文件有变化，需要配置 IOSFORGE_SYNC_TOKEN。" : "")
+        + (differs && controls?.flow && controls.flow.state !== "active" ? enableHint : "");
+    } else {
+      q("note").textContent = local ? "本地副本需自行拉取。请先保存本地改动，再到 Git 仓库运行 git pull --ff-only。打开主站会保留当前页面。" :
+        scope ? "这是发布主仓库。主站会随 Pages 发布更新，无需启动副本同步。" :
+        "当前显示网页版。填写 Token 并检查自己的仓库后，可查看构建工具版本和自动更新设置。电脑上的 Git 副本仍需手动拉取。";
+    }
+  }
+  function reset() {
+    generation++;
+    clearTimeout(timer);
+    view = controls = target = pending = null;
+    lastCheck = 0;
+    checking = false;
+    dot(false);
+    feedback();
+    q("target").textContent = "当前工作台";
+    q("installed").textContent = q("latest").textContent = "—";
+    q("changes").replaceChildren(); q("date").textContent = "";
+    q("options").hidden = q("now").hidden = q("later").hidden = true;
+    q("auto").checked = q("mail").checked = false;
+    q("task").removeAttribute("href");
+    q("note").textContent = "";
+    status("待检查");
+    lock();
+  }
+  function newest(force) {
+    if (force || !releaseRequest || Date.now() - releaseRequest.at > 300000) {
+      releaseRequest = { at: Date.now(), value: tools.publicRelease() };
+    }
+    return releaseRequest.value;
+  }
+  async function loadOptions(scope, seq) {
+    const [flow, config] = await Promise.allSettled([readWorkflow(scope), readConfig(scope)]);
+    if (!active(scope) || seq !== generation) return;
+    controls = { flow: flow.value, config: config.value };
+    q("auto").checked = controls.flow?.state === "active";
+    q("mail").checked = !!controls.config?.mail;
+    q("task").href = scope.url + workflow;
+    if (!controls.flow || !controls.config) feedback([
+      !controls.flow && "无法读取同步工作流，请检查 Actions 权限及工作流是否已安装。",
+      !controls.config && "通知设置读取失败，已禁止覆盖。"
+    ].filter(Boolean).join(" "), true);
+  }
+  async function check(force = false, marker = null) {
+    const scope = target;
+    if (!active(scope) || saving || (checking && !force)) return;
+    const seq = ++generation;
+    checking = true;
+    lock();
+    if (!pending) feedback();
+    status("正在检查版本…");
+    const workspace = scope && scope.name.toLowerCase() !== upstream;
+    if (scope) {
+      q("target").textContent = scope.name + " · " + scope.branch + (scope.private ? " · 私有" : " · 公开");
+    }
+    const showSettings = workspace && scope.branch === state.branch && dialog.open && !pending;
+    if (showSettings) controls = null;
+    try {
+      const [info, installed, stamp] = await Promise.all([newest(force), workspace ? marker || readIndex(scope) : null, localCheck]);
+      if (stamp) webStamp = stamp;
+      const versions = await tools.compareVersions(installed, info);
+      if (!active(scope) || seq !== generation) return;
+      if (showSettings || (dialog.open && workspace && !controls && scope.branch === state.branch && !pending)) await loadOptions(scope, seq);
+      if (!active(scope) || seq !== generation) return;
+      showVersions(scope, versions, info);
+      lastCheck = Date.now();
+    } catch (e) {
+      if (!active(scope) || seq !== generation) return;
+      releaseRequest = null;
+      status("暂时无法检查版本", "error");
+      feedback(e.status === 404 ? "当前仓库缺少更新清单，请按说明安装新版更新器。" :
+        "检查失败，未改动仓库。请检查网络及访问权限后重试。", true);
+      view = controls = null;
+      q("now").hidden = q("later").hidden = q("options").hidden = true;
+      q("note").textContent = "没有取得可核验的最新版本，已停止本次检查。";
+    } finally {
+      if (seq === generation) { checking = false; lock(); }
+    }
+  }
+  function attach(repository, marker) {
+    if (!repository.default_branch || state.closed) { reset(); return; }
+    if (target && active(target) && target.branch === repository.default_branch) return;
+    reset();
+    target = { name: repository.full_name, branch: repository.default_branch, base: repoBase(), id: repository.id,
+      url: "https://github.com/" + repository.full_name, private: repository.private, token: state.token };
+    check(false, marker);
+  }
+  function stopped(scope) {
+    return !active(scope) || scope?.branch !== state.branch || state.busy || state.cleanupBusy;
+  }
+  async function follow(scope, id, count = 0) {
+    if (!active(scope) || !pending) return;
+    try {
+      if (id) {
+        const run = await request(scope, "/actions/runs/" + id);
+        if (!active(scope) || !pending) return;
+        if (run.id !== id || run.head_branch !== scope.branch || run.path !== ".github/workflows/upstream-sync.yml") throw new Error();
+        if (run.status === "completed" && run.conclusion !== "success") {
+          pending = null;
+          status("同步未成功", "error");
+          feedback("本次同步未成功，请打开同步记录查看冲突、权限或网络错误。", true);
+          lock();
+          return;
+        }
+      }
+      const mark = await readIndex(scope);
+      const info = await newest(false);
+      const versions = await tools.compareVersions(mark, info);
+      if (!active(scope) || !pending) return;
+      if (!versions.changed.length) {
+        pending = null;
+        showVersions(scope, versions, info);
+        feedback("已重新核对默认分支，工具已更新。" + (mark.profile === "build-only" ? "" : "独立网页还需等待 Pages 发布完成。"));
+        lock();
+        return;
+      }
+    } catch { /* A transient read error must not start a second update. */ }
+    if (!active(scope) || !pending) return;
+    if (count >= 18) {
+      pending = null;
+      status("更新结果待核对");
+      feedback("仍未确认更新结果，请打开同步记录核对，再点“检查更新”。", true);
+      lock();
+    } else timer = setTimeout(() => follow(scope, id, count + 1), 5000);
+  }
+  async function perform(action, desired) {
+    const scope = target;
+    if (saving || checking || pending || !scope || !controls || stopped(scope) || !view) { lock(); return; }
+    const expected = controls;
+    const send = (path, options) => request(scope, path, options);
+    saving = true;
+    lock();
+    setBusy(true, "正在更新仓库设置…");
+    feedback(action === "sync" ? "正在提交更新请求，请保持页面打开…" : "正在保存设置…");
+    try {
+      const repo = await send("");
+      if (repo.id !== scope.id || repo.default_branch !== scope.branch || repo.private !== scope.private ||
+          repo.full_name?.toLowerCase() !== scope.name.toLowerCase()) throw new Error("仓库或默认分支已变化，请重新检查。");
+      if (action === "mail") {
+        const cfg = await readConfig(scope);
+        if (cfg.sha !== expected.config.sha) throw new Error("通知设置已变化，请重新检查后再操作。");
+        const value = { ...cfg.config, version: 1, repository_id: scope.id, notify_via_github: desired };
+        await send(configPath, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+          branch: scope.branch, message: "Update iOSForge notification preference [skip ci]",
+          content: utf8Base64(JSON.stringify(value, null, 2) + "\n"), sha: cfg.sha,
+        }) });
+        const saved = await readConfig(scope);
+        if (saved.mail !== desired || !saved.sha || saved.config?.repository_id !== scope.id) throw new Error("通知设置暂未核实，请重新检查。");
+        expected.config = saved;
+        feedback(desired ? "更新成功提醒已开启。首次安装新版更新器后，从下一次工具更新开始通知。" : "更新成功提醒已关闭。");
+      } else {
+        const flow = await readWorkflow(scope);
+        if (flow.id !== expected.flow.id || flow.state !== expected.flow.state) throw new Error("同步工作流状态已变化，请重新检查。");
+        if (action === "auto") {
+          if (desired !== (flow.state === "active")) await send(workflow + (desired ? "/enable" : "/disable"), { method: "PUT" });
+          const saved = await readWorkflow(scope);
+          if ((saved.state === "active") !== desired) throw new Error("自动更新设置暂未核实，请重新检查。");
+          expected.flow = saved;
+          if (view?.differs) {
+            q("note").textContent = q("note").textContent.replace(enableHint, "") + (desired ? "" : enableHint);
+          }
+          feedback(desired ? "自动更新已开启，GitHub 定时检查可能延迟。" : "自动更新已关闭，已启动的任务会继续运行。");
+        } else {
+          const [mark, info] = await Promise.all([readIndex(scope), newest(true)]);
+          const versions = await tools.compareVersions(mark, info);
+          if (view?.from !== versions.from || view?.to !== versions.to || !versions.changed.length) {
+            throw new Error("版本已变化，请重新检查后再决定是否更新。");
+          }
+          const id = await tools.dispatchUpdate(send, workflow, scope.branch, flow.state === "active");
+          if (!active(scope)) return;
+          pending = { id };
+          if (id) q("task").href = scope.url + "/actions/runs/" + id;
+          feedback("已提交同步请求，正在核对实际版本。可以关闭弹窗。");
+          status("正在同步工具…");
+          timer = setTimeout(() => follow(scope, id), 4000);
+        }
+      }
+    } catch (e) {
+      if (active(scope)) {
+        controls = null;
+        status("请重新核对更新状态", "error");
+        q("now").hidden = true;
+        feedback(e.uncertain ? "提交响应中断，请检查同步记录和当前设置，避免重复提交。" :
+          e.status === 403 ? "GitHub 拒绝操作。请检查 Actions、Contents 的读写权限及仓库设置。" :
+          e.message + " 请点“检查更新”核对。", true);
+      }
+    } finally {
+      saving = false;
+      if (active(scope)) {
+        q("auto").checked = expected.flow?.state === "active";
+        q("mail").checked = !!expected.config?.mail;
+      }
+      setBusy(false);
+      lock();
+    }
+  }
+  launch.addEventListener("click", () => {
+    if (!dialog.open) dialog.showModal();
+    dot(false);
+    if (!pending && !saving) check();
+  });
+  dialog.addEventListener("close", () => {
+    if (view?.differs || view?.refresh) dot(preference(view.key + ".later") !== view.revision);
+  });
+  q("close").addEventListener("click", () => dialog.close());
+  q("check").addEventListener("click", () => check(true));
+  q("later").addEventListener("click", () => {
+    if (!view) return;
+    preference(view.key + ".later", view.revision);
+    dialog.close();
+  });
+  q("now").addEventListener("click", () => {
+    if (view?.differs) perform("sync");
+    else if (view?.refresh) globalThis.open("https://mango6i.github.io/iOSForge/", "_blank", "noopener,noreferrer");
+  });
+  q("auto").addEventListener("change", () => perform("auto", q("auto").checked));
+  q("mail").addEventListener("change", () => perform("mail", q("mail").checked));
+  const background = () => {
+    if (!document.hidden && !dialog.open && !pending && !state.closed && !state.busy && Date.now() - lastCheck > 900000) check();
+  };
+  document.addEventListener("visibilitychange", background);
+  globalThis.window?.setInterval?.(background, 15 * 60 * 1000);
+  return { attach, reset, check, lock };
+}
+
+state.updates = createUpdateCenter(globalThis.IOSForgeRepositories);
 setupDesktopHelp();
 applyHostingIdentity(globalThis.IOSForgeHosting?.defaults());
 updateIpaFields();
@@ -1804,6 +2156,7 @@ updateSourceMode();
 resetCleanupSettings();
 globalThis.window?.addEventListener?.("load", async () => {
   pageLoaded = true;
+  state.updates?.check();
   const repo = repoInput.value, branch = branchInput.value;
   const identity = await globalThis.IOSForgeHosting?.read();
   if (identity && !state.busy && !state.closed && !tokenInput.value && repoInput.value === repo && branchInput.value === branch) applyHostingIdentity(identity);

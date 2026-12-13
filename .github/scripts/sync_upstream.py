@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 UPSTREAM = "mango6i/iOSForge"
 MANIFEST = ".github/iosforge-release.json"
 DOCUMENTATION = "docs/private-build.md"
+UPDATE_SETTINGS = ".github/iosforge-updates.json"
 BASE_FILES = {
     ".github/actions/setup-ios/action.yml", ".github/scripts/cleanup.py",
     ".github/scripts/publish_outputs.py", ".github/scripts/sync_upstream.py",
@@ -52,6 +53,37 @@ def managed_files(manifest: dict) -> dict[str, str]:
         raise RuntimeError("Release documentation includes an unsafe path or checksum.")
     files.update(documentation)
     return files
+
+def version_id(files: dict[str, str]) -> str:
+    """Stable across user commits, installations and line endings."""
+    listing = "".join(f"{path}:{files[path]}\n" for path in sorted(files))
+    return hashlib.sha256(listing.encode()).hexdigest()[:12]
+
+
+def update_notice(target, local, commit: str, version: str) -> None:
+    """Notify the owner only on an opted-in, completed sync in this repository."""
+    if UPDATE_SETTINGS not in local:
+        return
+    try:
+        settings = json.loads(target.blob(local[UPDATE_SETTINGS]))
+        repo_id = os.environ.get("GITHUB_REPOSITORY_ID", "")
+        if (not isinstance(settings, dict) or settings.get("version") != 1
+                or settings.get("notify_via_github") is not True or not repo_id.isdecimal()
+                or str(settings.get("repository_id")) != repo_id):
+            return
+        owner = target.repository.split("/")[0]
+        if not re.fullmatch(r"[a-zA-Z0-9-]{1,39}", owner) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise ValueError("Invalid update identity")
+        # Use the Actions bot even when the sync itself used the owner's workflow token.
+        bot = Api(target.repository, os.environ["GITHUB_TOKEN"])
+        bot.call("POST", f"/commits/{commit}/comments", {
+            "body": f"@{owner} iOSForge 工具已成功更新至 `v{version}`。\n\n"
+                    "请在工作台的「版本更新」查看详情。",
+        })
+        print("Posted an update notification on the sync commit. Email delivery depends on GitHub settings.")
+    except (ValueError, RuntimeError, KeyError, OSError):
+        print("::warning::Tools updated successfully. The optional GitHub notification could not be confirmed.")
+
 
 def plan(installed: dict, upstream: dict, current: dict[str, bytes], incoming: dict[str, bytes], workflows: bool):
     baseline, latest = managed_files(installed), managed_files(upstream)
@@ -173,6 +205,8 @@ def synchronize(target: Api, upstream: Api, branch: str, workflows: bool) -> boo
     commit = target.call("POST", "/git/commits", {"tree":tree["sha"],"parents":[head],"message":f"Sync iOSForge tools from {upstream_head[:12]} [skip ci]"})
     target.call("PATCH", "/git/refs/heads/"+quote(branch,safe=""), {"sha":commit["sha"],"force":False})
     print(f"Updated {len(changes)-1} tool file(s) from {upstream_head[:12]}. Sources, products, cleanup rules and history were preserved.")
+    if changes.keys() - {MANIFEST}:
+        update_notice(target, local, commit["sha"], version_id(managed_files(manifest)))
     if installed.get("profile", "full") == "full":
         try:
             target.call("POST", "/actions/workflows/pages.yml/dispatches", {"ref":branch})

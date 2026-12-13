@@ -97,7 +97,7 @@
       const probe = await request(`${base}/git/blobs`, { probe: true });
       if (probe?.sha !== emptyBlob) return null;
       return { id: repo.id, full_name: repo.full_name, private: repo.private, default_branch: current.default_branch || repo.default_branch || "main",
-        verification: { repository: current, workflow, user: { id: user.id, login: user.login }, checkedAt: Date.now() } };
+        verification: { repository: current, workflow, marker, user: { id: user.id, login: user.login }, checkedAt: Date.now() } };
     }
     const preferredRepo = !scanAll && owned.find(repo => priority(repo) === 0);
     if (preferredRepo) {
@@ -120,5 +120,101 @@
     repositories.sort((a, b) => Number(b.private) - Number(a.private) || a.full_name.localeCompare(b.full_name));
     return { user: { id: user.id, login: user.login }, repositories, incomplete: failures.length > 0, failures };
   }
-  return { discover };
+
+  // The public release feed never sees the selected repository or its credentials.
+  const updatesURL = "https://mango6i.github.io/iOSForge/updates.json";
+  const updateWorkflow = ".github/workflows/upstream-sync.yml";
+  function versionFiles(index, profile = index?.profile || "full") {
+    const digest = /^[a-f0-9]{64}$/;
+    if (index?.version !== 1 || index.upstream !== upstream || !["full", "build-only"].includes(profile)
+        || !["full", "build-only"].includes(index.profile || "full")
+        || !digest.test(index.files?.[".github/workflows/build.yml"]) || !digest.test(index.files?.[updateWorkflow])
+        || Object.keys(index.documentation || {}).some(p => p !== "docs/private-build.md")) {
+      throw new Error("无法识别 iOSForge 版本清单，请按更新说明核对安装情况。");
+    }
+    const result = Object.create(null);
+    for (const [name, hash] of Object.entries({ ...index.files, ...index.documentation })) {
+      if (!digest.test(hash) || !/^(?:\.github\/(?:actions|scripts|workflows)\/|iosforge\/|scripts\/|web\/|docs\/private-build\.md$|pyproject\.toml$)/.test(name)
+          || name.includes("..") || name.includes("\\")) throw new Error("版本清单格式异常，已停止检查。");
+      if (profile === "build-only" && (name.startsWith("web/") || name === ".github/workflows/pages.yml")) continue;
+      result[name] = hash;
+    }
+    return result;
+  }
+  async function versionId(files) {
+    const listing = Object.keys(files).sort().map(p => p + ":" + files[p] + "\n").join("");
+    const hash = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(listing));
+    return Array.from(new Uint8Array(hash).subarray(0, 6), n => n.toString(16).padStart(2, "0")).join("");
+  }
+  function webFiles(files) {
+    return Object.fromEntries(Object.entries(files).filter(([p]) => p.startsWith("web/")));
+  }
+  async function compareVersions(installed, release) {
+    if (release.profile !== "full") throw new Error("无法确认主仓库的发布版本。");
+    const current = installed ? versionFiles(installed) : {};
+    const latest = versionFiles(release, installed?.profile || "full");
+    if (!Object.keys(webFiles(release.files)).length) throw new Error("网页版本信息不完整。");
+    const paths = new Set([...Object.keys(current), ...Object.keys(latest)]);
+    const changed = installed ? [...paths].filter(p => current[p] !== latest[p]).sort() : [];
+    const [from, to, web] = await Promise.all([versionId(current), versionId(latest), versionId(webFiles(release.files))]);
+    return { from, to, web, changed };
+  }
+  // A local clone served directly from web/ has no Pages version stamp. Read only
+  // fixed first-party files, never paths supplied by a remote release feed.
+  async function localWebVersion(href, send = globalThis.fetch) {
+    const base = new URL(href);
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(base.hostname) || !["http:", "https:"].includes(base.protocol)) return null;
+    const names = ["app.js", "build-logs.js", "favicon.svg", "guide.html", "guide.js", "host-context.js",
+      "index.html", "source-upload.js", "styles.css", "vendor/fflate-0.8.2.js", "vendor/fflate-LICENSE.txt"];
+    const entries = await Promise.all(names.map(async name => {
+      const response = await send(new URL(name, base).href, { cache: "no-store", credentials: "omit",
+        redirect: "error", referrerPolicy: "no-referrer", signal: globalThis.AbortSignal?.timeout?.(6000) });
+      if (!response.ok) throw new Error("本地网页文件读取失败。");
+      const text = (await response.text()).replace(/\r\n/g, "\n").replace(/\n+$/, "") + "\n";
+      const data = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+      return ["web/" + name, Array.from(new Uint8Array(data), n => n.toString(16).padStart(2, "0")).join("")];
+    }));
+    return versionId(Object.fromEntries(entries));
+  }
+  async function publicRelease(send = globalThis.fetch) {
+    const reply = await send(updatesURL, {
+      credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
+      signal: globalThis.AbortSignal?.timeout?.(10000),
+    });
+    if (!reply.ok) throw new Error("主仓库的版本信息暂时无法读取。");
+    const info = await reply.json();
+    if (!/^[a-f0-9]{40}$/.test(info?.commit) || !Number.isFinite(Date.parse(info?.published_at))) {
+      throw new Error("版本信息不完整，请稍后重新检查。");
+    }
+    return info;
+  }
+
+  async function dispatchUpdate(request, path, branch, active) {
+    // GitHub does not dispatch disabled workflows. Restore manual-only mode even on errors.
+    let enabled = false;
+    try {
+      if (!active) {
+        try {
+          await request(path + "/enable", { method: "PUT" });
+          enabled = true;
+        } catch (error) {
+          // A lost response can still leave an hourly workflow running.
+          enabled = !!error.uncertain;
+          throw error;
+        }
+      }
+      const result = await request(path + "/dispatches", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-GitHub-Api-Version": "2026-03-10" },
+        body: JSON.stringify({ ref: branch }),
+      });
+      return Number.isSafeInteger(result?.workflow_run_id) ? result.workflow_run_id : null;
+    } finally {
+      if (enabled) {
+        try { await request(path + "/disable", { method: "PUT" }); }
+        catch { throw new Error("未能确认已恢复关闭自动更新，请打开同步记录核对工作流状态及本次任务，避免重复提交。"); }
+      }
+    }
+  }
+  return { discover, compareVersions, publicRelease, dispatchUpdate, localWebVersion };
 });
