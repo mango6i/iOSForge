@@ -298,8 +298,10 @@ function showCleanupRuntime(runtime) {
   label.textContent = !runtime.enabled ? "后台：已停用"
     : runtime.pending ? "后台：正在检查"
     : runtime.retry ? "后台：上次检查失败，保存规则可重新检查"
+    : runtime.cleaned && runtime.workflowState.startsWith("disabled") ? "后台：清理完成，等待新构建"
     : runtime.workflowState.startsWith("disabled") ? "后台：已停止，等待新构建"
     : "后台：定时检查已开启";
+  if (runtime.entries?.length) reconcileCleanup(runtime.entries);
 }
 
 function cleanupMinutesFromControls() {
@@ -676,10 +678,12 @@ async function loadCurrentOutputs(run) {
   const rootTree = commit.tree?.sha;
   if (!/^[0-9a-f]{40}$/i.test(rootTree || "")) throw new Error("无法读取仓库文件树，请稍后重试。");
   const root = await request(`/git/trees/${rootTree}`);
+  if (root.truncated || !Array.isArray(root.tree)) throw new Error("仓库文件树不完整，请稍后重试。");
   const sourcesRoot = root.tree?.find(item => item.path === "sources" && item.type === "tree" && item.mode === "040000");
   if (!sourcesRoot) return result([]);
   if (!/^[0-9a-f]{40}$/i.test(sourcesRoot.sha || "")) throw new Error("sources 目录信息不完整，请稍后重试。");
   const sources = await request(`/git/trees/${sourcesRoot.sha}`);
+  if (sources.truncated || !Array.isArray(sources.tree)) throw new Error("源码目录信息不完整，请稍后重试。");
   const downloadRoot = sources.tree?.find(item => item.path === "Download" && item.type === "tree" && item.mode === "040000");
   if (!downloadRoot) return result([]);
   if (!/^[0-9a-f]{40}$/i.test(downloadRoot.sha || "")) throw new Error("sources/Download 目录信息不完整，请稍后重试。");
@@ -1331,6 +1335,67 @@ function resetProjects(message = "点击“读取项目”查看 sources/ 下已
   state.projects = [];
   if ($("#project-list")) renderProjects(message);
 }
+
+// A cleanup journal can be older than a new upload at the same path. Use it
+// only to trigger a read. Never delete or hide a file based on its name alone.
+const checkedCleanupViews = new WeakMap();
+function reconcileCleanup(entries) {
+  if (state.busy || state.closed || !state.workspace || !historyMatchesInputs()) return;
+  const { branch, token, projects, artifacts, runId } = state, base = repoBase();
+  if (!projects.length && !artifacts.length) return;
+  const removed = new Map();
+  for (const entry of entries) {
+    if (!Array.isArray(entry?.removed_paths)) continue;
+    for (const path of entry.removed_paths) removed.set(path, [entry.cleanup_run_id, entry.timestamp]);
+  }
+  const current = () => !state.closed && !state.busy && state.token === token && state.branch === branch
+    && historyMatchesInputs() && repoBase() === base;
+  async function check(key, list, read, apply, warn) {
+    const matches = list.filter(item => removed.has(item.path));
+    if (!matches.length) return;
+    const stamp = JSON.stringify(matches.map(item => removed.get(item.path)));
+    if (checkedCleanupViews.get(list) === stamp) return;
+    checkedCleanupViews.set(list, stamp);
+    const valid = () => current() && state[key] === list && checkedCleanupViews.get(list) === stamp
+      && (key !== "artifacts" || state.runId === runId);
+    try {
+      const data = await read();
+      if (valid()) {
+        apply(data);
+        checkedCleanupViews.set(state[key], stamp);
+      } else if (checkedCleanupViews.get(list) === stamp) checkedCleanupViews.delete(list);
+    } catch {
+      if (valid()) warn();
+      if (checkedCleanupViews.get(list) === stamp) checkedCleanupViews.delete(list);
+    }
+  }
+  const readProject = path => {
+    if (!current()) throw new Error("页面会话已变化");
+    return github(path);
+  };
+  check("projects", projects, () => IOSForgeUpload.listProjects({ api: readProject, base, branch }), data => {
+    const select = $("#project-list"), previous = projects.find(item => item.name === select.value);
+    state.projects = data.projects;
+    renderProjects(data.projects.length ? `清理后已核对，当前有 ${data.projects.length} 个项目。` : "清理后已核对，当前分支没有可管理的源码项目。");
+    if (data.projects.length && (!previous || !data.projects.some(item => item.name === previous.name && item.sha === previous.sha))) {
+      const prompt = element("option", "", "请选择要管理的项目");
+      prompt.value = ""; select.prepend(prompt); select.value = ""; updateProjectControls();
+    }
+  }, () => { $("#project-message").textContent = "清理后暂时无法核对项目，保留上次列表，请重新读取项目。"; });
+  check("artifacts", artifacts, () => loadCurrentOutputs(), ({ items }) => {
+    const live = new Map(items.map(item => [item.path, item.sha]));
+    const kept = artifacts.filter(item => live.get(item.path) === item.sha);
+    if (downloadMessage.dataset.kind === "cleanup-read") downloadMessage.hidden = true;
+    if (kept.length === artifacts.length) return;
+    renderArtifacts(kept);
+    downloadMessage.hidden = true;
+    if (!kept.length && state.phase === "success") setStatus("success", "已完成", "本次产物已清理或被替换", "当前分支已不含原来的产物，已下载的文件不受影响。", "empty");
+  }, () => {
+    downloadMessage.hidden = false; downloadMessage.dataset.kind = "cleanup-read";
+    downloadMessage.textContent = "清理后暂时无法核对产物，请重新打开构建确认。";
+  });
+}
+
 function confirmProjectDeletion(project) {
   const target = `${project.path} · ${state.repo.owner}/${state.repo.name} · ${state.branch}`;
   const dialog = $("#delete-project-dialog");
@@ -1778,7 +1843,7 @@ artifacts.addEventListener("click", async event => {
     });
     renderArtifacts(state.artifacts.filter(item => item.id !== artifact.id));
     downloadMessage.dataset.kind = "success";
-    downloadMessage.textContent = `已从 sources/Download 永久删除 ${artifact.name}。最后一个文件删掉后 Download 文件夹会自动消失；源码、构建记录和已下载文件未受影响。`;
+    downloadMessage.textContent = `已从当前分支的 sources/Download 移除 ${artifact.name}。Git 历史仍可保留副本。源码、构建记录和已下载文件未受影响。`;
     if (!state.artifacts.length && state.phase === "success") setStatus("success", "已完成", "当前列表已无可下载产物", "可在仓库的 sources/Download 查看其他文件。", "empty");
   } catch (error) {
     downloadMessage.hidden = false;

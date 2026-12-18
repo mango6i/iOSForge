@@ -31,6 +31,52 @@ function checkCleanupNotifications() {
   viewer.cleanupChecks = () => [{ id: 1, status: 'completed', conclusion: 'success' }];
   entries.forEach(item => { item.actions_runs_deleted = 1; });
   assert(viewer.cleanupSections(false).at(-1)[1].includes('任务记录 5 条'));
+  viewer.cleanupChecks = () => [{ id: 1, run_number: 93, status: 'completed', conclusion: 'failure' },
+    { id: 2, run_number: 94, status: 'completed', conclusion: 'success' }];
+  viewer.cleanupRecord.entries = [{cleanup_run_id: 2, cleanup_notice: 'posted', repository_items_deleted: 2}];
+  const checks = viewer.cleanupSections(false).at(-1)[1];
+  assert(checks.includes('历史记录') && !checks.includes('将在下次检查重试'));
+  assert(checks.slice(checks.indexOf('#94')).includes('GitHub 已发布清理完成通知'));
+  assert(!viewer.cleanupSections(true).at(-1)[1].includes('#94'));
+}
+async function checkCleanupView() {
+  const project = { path: 'sources/Demo', name: 'Demo', sha: 'old' };
+  const output = { path: 'sources/Download/Demo.ipa', sha: 'old' };
+  const other = { path: 'sources/Download/Other.ipa', sha: 'live' };
+  const state = { token: 'fixture', branch: 'main', workspace: {}, runId: 88, projects: [project], artifacts: [output, other] };
+  const select = { value: 'Demo', prepend() {} }, message = {}, downloadMessage = { dataset: {} };
+  const entry = { cleanup_run_id: 94, timestamp: 't1', removed_paths: [project.path, output.path] };
+  let reads = 0, data = [{...project, sha: 'new'}], hold;
+  const c = vm.createContext({ state, historyMatchesInputs: () => true, repoBase: () => '/repos/owner/Private',
+    $: id => id === '#project-list' ? select : message, github() {}, updateProjectControls() {}, element: () => ({}),
+    IOSForgeUpload: { listProjects: async () => {
+      reads++;
+      if (data instanceof Error) throw data;
+      if (!data) return new Promise(resolve => { hold = resolve; });
+      return { projects: data };
+    } },
+    loadCurrentOutputs: async () => ({ items: [{...output, sha: 'new'}, other, {path: 'unrelated'}] }),
+    renderProjects: text => { message.textContent = text; },
+    renderArtifacts: items => { state.artifacts = items; }, downloadMessage,
+  });
+  vm.runInContext(app.slice(app.indexOf('const checkedCleanupViews'), app.indexOf('function confirmProjectDeletion(')), c);
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  c.reconcileCleanup([{ removed_paths: ['sources/Other'] }]);
+  assert.equal(reads, 0);
+  c.reconcileCleanup([entry]); c.reconcileCleanup([entry]); await tick();
+  assert.equal(state.projects[0].sha, 'new', 'same path re-upload must survive');
+  assert.equal(select.value, '', 'do not arm deletion of a different project version');
+  assert.deepEqual(state.artifacts, [other], 'discard stale download without adding unrelated files');
+  c.reconcileCleanup([entry]); await tick(); assert.equal(reads, 1);
+  data = Error('offline');
+  entry.timestamp = 't2'; c.reconcileCleanup([entry]); await tick();
+  assert.equal(state.projects[0].sha, 'new'); assert(message.textContent.includes('保留上次列表'));
+  data = null; c.reconcileCleanup([entry]);
+  state.branch = 'other'; hold({ projects: [] }); await tick();
+  assert.equal(state.projects.length, 1, 'late response from a previous branch');
+  state.branch = 'main'; data = [];
+  c.reconcileCleanup([entry]); await tick(); assert.equal(state.projects.length, 0);
+  assert.equal(reads, 4);
 }
 async function checkSavedAttempt() {
   const base = '/repos/owner/Private', branch = 'main';
@@ -77,6 +123,7 @@ async function check(options = {}) {
 }
 (async () => {
   checkCleanupNotifications();
+  await checkCleanupView();
   await checkSavedAttempt();
   const normal = await check(); assert.equal(normal.writes.length, 1); assert(!normal.error);
   assert.equal(normal.writes[0].source.path, 'sources/工程'); assert.equal(normal.writes[0].outputs[0].path, 'keep.deb'); assert(!('diagnostics' in normal.writes[0]));
