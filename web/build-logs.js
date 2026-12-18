@@ -174,21 +174,32 @@
       const result = [], actual = Array.isArray(cleanupRecord?.entries) ? cleanupRecord.entries : [];
       const checks = Array.isArray(cleanupRecord?.checks) ? cleanupRecord.checks : [];
       const reasons = { idle_stopped: "检查完成（没有待管理构建，定时清理已停止）", disabled: "检查完成（自动清理规则已关闭）", waiting: "检查完成（仍有构建进行中或尚未到期，定时清理继续等待）", cleaned: "清理完成", legacy_completed: "旧检查已完成（原记录已清理，没有详细检查结果）", retry_pending: "清理失败，未完成（将在下次检查重试）" };
+      const noticeLabels = new Map([
+        ["posted", "GitHub 已发布清理完成通知，邮件投递取决于账户设置。"],
+        ["unconfirmed", "清理已完成，未能确认 GitHub 通知是否发布。请查看本次清理提交的评论。"],
+        ["disabled", "清理完成通知已关闭。"],
+        ["muted", "本批任务均未开启通知。"],
+      ]);
       const actualLines = actual.map(item => {
+        const label = noticeLabels.get(item.cleanup_notice);
         const paths = Array.isArray(item.removed_paths) && item.removed_paths.length ? `\n  删除内容：${item.removed_paths.join("、")}` : "";
         const runIds = Array.isArray(item.deleted_run_ids) && item.deleted_run_ids.length ? `\n  删除构建记录：${item.deleted_run_ids.map(id => item.deleted_run_numbers?.[id] ? `#${item.deleted_run_numbers[id]}（ID ${id}）` : `运行 ID ${id}`).join("、")}` : "";
         const current = checks.find(check => Number(check.cleanup_run_id) === Number(item.cleanup_run_id));
         const retained = `\n  本轮清理检查 ${current?.run_number ? `#${current.run_number}` : `ID ${item.cleanup_run_id}`} 保留至下次回收，不是未删掉的编译任务。`;
-        return `[${exactTime(item.timestamp)}] 已执行清理 · 编译任务记录 ${Number(item.actions_runs_deleted) || 0} 条 · 源码／产物 ${Number(item.repository_items_deleted) || 0} 项${runIds}${paths}${retained}`;
+        return `[${exactTime(item.timestamp)}] 已执行清理 · 编译任务记录 ${Number(item.actions_runs_deleted) || 0} 条 · 源码／产物 ${Number(item.repository_items_deleted) || 0} 项${runIds}${paths}${label ? "\n  " + label : ""}${retained}`;
       });
       if (actualLines.length && !errorsOnly) result.push(["今日实际清理", actualLines.join("\n\n")]);
+      if (errorsOnly) {
+        const missed = actualLines.filter((_, index) => actual[index].cleanup_notice === "unconfirmed");
+        if (missed.length) result.push(["清理通知未确认", missed.join("\n\n")]);
+      }
       const systemLines = (cleanupRecord?.system_deletions || []).map(item => `[${exactTime(item.timestamp)}] 已删除 ${item.deleted_run_ids?.length || 0} 条旧清理检查记录及对应 GitHub 日志\n  已删除：${(item.deleted_run_ids || []).map(id => { const record = item.deleted_runs?.find(run => Number(run.id) === Number(id)); return record?.run_number ? `#${record.run_number}（ID ${id}）` : `运行 ID ${id}`; }).join("、")}\n  本轮检查 ${item.retained_run_number ? `#${item.retained_run_number}` : `ID ${item.cleanup_run_id}`} 保留至下一次回收。\n  未删除源码和产物；当天检查明细仍保留。`);
       if (systemLines.length && !errorsOnly) result.push(["今日清理检查记录回收", systemLines.join("\n\n")]);
       const notificationLines = (cleanupRecord?.notification_deletions || []).map(item => {
         const removed = item.removed || [], ids = [...new Set(removed.map(record => record.run_id).filter(Number.isSafeInteger))];
         const closed = [...new Set(removed.filter(record => record.container_closed).map(record => record.issue_number).filter(Number.isSafeInteger))];
         const actions = [];
-        if (ids.length) actions.push(`已清理 ${ids.length} 项构建通知结果`);
+        if (ids.length) actions.push(`已移除 ${ids.length} 项构建通知，源码和产物请看“今日实际清理”`);
         if (closed.length) actions.push(`已关闭 ${closed.length} 个空通知容器`);
         return [`[${exactTime(item.timestamp)}] ${actions.join("；") || "通知记录已处理"}`,
           ...(ids.length ? [`  对应运行 ID：${ids.join("、")}`] : []),
@@ -198,17 +209,23 @@
       if (notificationLines.length && !errorsOnly) result.push(["今日通知记录清理", notificationLines.join("\n\n")]);
       const visibleChecks = cleanupChecks().filter(item => !errorsOnly || ["failure", "cancelled", "timed_out", "action_required", "startup_failure"].includes(item.conclusion));
       const checkLines = visibleChecks.map(item => {
-        const deletion = actual.find(record => Number(record.cleanup_run_id) === Number(item.id));
+        const deletions = actual.filter(record => Number(record.cleanup_run_id) === Number(item.id));
+        const total = key => deletions.reduce((sum, record) => sum + (Number(record[key]) || 0), 0);
         const check = checks.find(record => Number(record.cleanup_run_id) === Number(item.id));
         const resultLabel = item.conclusion === "success"
-          ? deletion
-            ? `清理完成（删除编译任务记录 ${Number(deletion.actions_runs_deleted) || 0} 条、源码／产物 ${Number(deletion.repository_items_deleted) || 0} 项）`
+          ? deletions.length
+            ? `清理完成（删除编译任务记录 ${total("actions_runs_deleted")} 条、源码／产物 ${total("repository_items_deleted")} 项）`
             : reasons[check?.result] || "检查成功（旧记录没有检查明细，请查看 GitHub 原始日志）"
           : item.status !== "completed"
             ? labels[item.status] || item.status || "检查中"
             : check?.result === "legacy_completed" ? `旧检查${labels[item.conclusion] || "结果未知"}（原记录已清理，没有详细检查结果）`
               : reasons[check?.result] || labels[item.conclusion] || item.conclusion || "结果未知";
-        const detail = check?.detail ? `\n  原因：${clean(check.detail, context?.token)}` : "";
+        const reason = /branch (changed during cleanup|moved while publishing cleanup)/i.test(check?.detail || "")
+          ? "清理时分支有新提交，本次没有提交文件删除。请核对后续清理明细。"
+          : /cleanup rules changed during cleanup/i.test(check?.detail || "")
+            ? "清理设置有变化，已停止本次文件删除。请核对最新规则。"
+            : clean(check?.detail, context?.token);
+        const detail = reason ? `\n  原因：${reason}` : "";
         return `[${exactTime(check?.timestamp || item.created_at)}] 后台检查 #${item.run_number || item.id} · ${resultLabel}${detail}`;
       });
       if (checkLines.length) result.push([errorsOnly ? "今日异常检查" : "今日后台检查（从早到晚）", checkLines.join("\n\n")]);
@@ -343,8 +360,9 @@
         const allChecks = cleanupChecks(), completed = allChecks.filter(item => item.status === "completed").length;
         const reclaimed = (cleanupRecord?.system_deletions || []).reduce((sum, item) => sum + (item.deleted_run_ids?.length || 0), 0);
         notice.textContent = nextError ? `部分清理记录更新失败：${nextError}` : `${stopped ? "定时清理已停止" : "定时清理运行中"}；今天 ${completed} 次检查已完成${allChecks.length > completed ? `、${allChecks.length - completed} 次排队或执行中` : ""}，${actual} 次实际清理，已回收 ${reclaimed} 条旧检查记录。${!cleanupEnabled ? "自动清理规则已关闭，不会随新构建启动。" : stopped ? "下一次构建会自动开启。" : "没有待管理构建后会自动停止。"}记录每 ${current.token ? "30 秒" : "10 分钟"}刷新${current.token ? "" : "（填写 Token 可加快）"}，跨天自动清除昨天的页面记录。`;
-        onCleanupStatus?.({ base: current.base, branch: current.branch, enabled: cleanupEnabled, workflowState: cleanupWorkflowState, pending: allChecks.some(item => item.status !== "completed") });
-        q("#logs-badge").textContent = nextError ? "明细更新失败" : stopped ? "清理已停止" : "今日清理";
+        const retry = !nextError && allChecks.at(-1)?.conclusion === "failure";
+        onCleanupStatus?.({ base: current.base, branch: current.branch, enabled: cleanupEnabled, workflowState: cleanupWorkflowState, pending: allChecks.some(item => item.status !== "completed"), retry });
+        q("#logs-badge").textContent = nextError ? "明细更新失败" : retry ? "上次检查失败" : stopped ? "清理已停止" : "今日清理";
       } catch (error) {
         if (generation !== epoch) return;
         rolloverCleanupDay();

@@ -11,7 +11,9 @@ import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -35,6 +37,7 @@ DEFAULT_CONFIG = {
     "delete_failed_runs": True,
     "success_retention_minutes": 60,
     "notify_via_github": True,
+    "notify_cleanup": True,
 }
 NOTIFICATION_ISSUE_TITLE = "iOSForge 构建通知"
 NOTIFICATION_MARKER = "<!-- iosforge-notifications:v2 -->"
@@ -58,6 +61,10 @@ class ApiError(RuntimeError):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+
+class CleanupHeadChanged(RuntimeError):
+    """Retry the Git transaction only, never the preceding Actions deletions."""
 
 
 def issues_unavailable(error: ApiError) -> bool:
@@ -169,7 +176,7 @@ def stop_cleanup_if_idle(api: GitHubApi, branch: str) -> bool:
 
 
 def record_cleanup_check(api: GitHubApi, branch: str, run_id: int, result: str,
-                         managed: int = 0, detail: str = "") -> None:
+                         managed: int = 0, detail: str = "", *, notice_status: str = "") -> None:
     now = utc_now()
     value, _ = daily_cleanup_log(api, branch, now)
     checks = [item for item in value.get("checks", [])
@@ -179,6 +186,12 @@ def record_cleanup_check(api: GitHubApi, branch: str, run_id: int, result: str,
                    "run_number": int(os.environ.get("IOSFORGE_RUN_NUMBER", "0") or "0"),
                    "managed_builds": managed, "detail": detail[:500]})
     value["checks"] = checks[-200:]
+    # A short retention window can finish several batches under one run ID.
+    if notice_status:
+        for entry in reversed(value["entries"]):
+            if isinstance(entry, dict) and entry.get("cleanup_run_id") == run_id:
+                entry["cleanup_notice"] = notice_status
+                break
     save_cleanup_log(api, branch, value)
 
 
@@ -435,6 +448,8 @@ def validated_config(value: dict | None) -> dict:
         config["enabled"] = value.get("enabled") is True
         config["delete_failed_runs"] = value.get("delete_failed_runs") is True
         config["notify_via_github"] = value.get("notify_via_github") is True
+        # Existing installations inherit the saved preference, including opt-outs.
+        config["notify_cleanup"] = value.get("notify_cleanup", config["notify_via_github"]) is True
         minutes = value.get("success_retention_minutes")
         if isinstance(minutes, int) and not isinstance(minutes, bool) and 0 <= minutes <= 525_600:
             config["success_retention_minutes"] = minutes
@@ -922,6 +937,66 @@ def branch_tree(api: GitHubApi, branch: str) -> tuple[str, str, dict[str, dict]]
     return head, tree_sha, entries
 
 
+class CleanupResult(NamedTuple):
+    commit: str
+    removed_paths: list[str]
+    deleted_run_ids: list[int]
+    notify_paths: set[str]
+
+
+def notify_cleanup(api: GitHubApi, config: dict, result: CleanupResult,
+                   manifests: dict[int, dict], run_numbers: dict[int, int]) -> str:
+    """One owner mention per committed batch. Never put uploaded names in a notification."""
+    if not result.commit or not (result.deleted_run_ids or result.removed_paths):
+        return ""
+    if not config["enabled"] or not config["notify_cleanup"]:
+        return "disabled"
+    ids = [key for key in result.deleted_run_ids if manifests[key].get("notify_via_github", True) is True]
+    if not ids and not result.notify_paths:
+        return "muted"
+    owner = api.repository.split("/", 1)[0]
+    if not re.fullmatch(r"[a-zA-Z0-9-]{1,39}", owner) or not re.fullmatch(r"[0-9a-f]{40}", result.commit):
+        print("::warning::Cleanup saved. Cannot verify the notification target.")
+        return "unconfirmed"
+    outputs = sum(path.startswith("sources/Download/") for path in result.notify_paths)
+    sources = len(result.notify_paths) - outputs
+    labels = [f"#{run_numbers[key]}" if type(run_numbers.get(key)) is int else f"ID {key}" for key in ids[:20]]
+    lines = [
+        f"@{owner} **iOSForge 自动清理完成**",
+        "",
+        f"- 已删除构建记录 {len(ids)} 条、源码目录 {sources} 个、产物 {outputs} 个。",
+    ]
+    if labels:
+        lines.append("- 构建记录 `" + "、".join(labels) + ("`" if len(ids) <= 20 else "` 等"))
+    lines.extend([
+        f"- 北京时间 `{cleanup_local_time():%Y-%m-%d %H:%M:%S}`",
+        "",
+        "仅统计已开启通知的任务。完整明细请在工作台「运行日志 → 清理记录（今天）」查看。",
+    ])
+    # A fresh commit is the receipt. A failed ref update cannot reach this
+    # point, and retrying an already committed batch finds no manifests.
+    # Never retry an ambiguous POST blindly: GitHub may have accepted it.
+    path = f"/commits/{result.commit}/comments"
+    body = "\n".join(lines)
+    try:
+        posted = api.request("POST", path, {"body": body})
+        if isinstance(posted, dict) and posted.get("commit_id") == result.commit and posted.get("id"):
+            return "posted"
+    except (RuntimeError, OSError, ValueError, HTTPException) as error:
+        print(f"Cleanup notification response unavailable ({getattr(error, 'status', 'network')}).")
+    try:
+        comments = api.request("GET", path + "?per_page=100")
+        if isinstance(comments, list) and any(
+            isinstance(item, dict) and item.get("commit_id") == result.commit and item.get("body") == body
+            and isinstance(item.get("user"), dict) and item["user"].get("login") == "github-actions[bot]" for item in comments
+        ):
+            return "posted"
+    except (RuntimeError, OSError, ValueError, HTTPException):
+        pass
+    print("::warning::Cleanup saved. GitHub cleanup notification could not be confirmed.")
+    return "unconfirmed"
+
+
 def cleanup_tree(
     api: GitHubApi,
     branch: str,
@@ -933,8 +1008,13 @@ def cleanup_tree(
     deleted_run_ids: list[int] | None = None,
     deleted_run_numbers: dict[int, int] | None = None,
     completed_runs: dict[int, dict] | None = None,
-) -> tuple[int, list[str]]:
+    expected_config: dict | None = None,
+) -> CleanupResult:
     head, tree_sha, current = branch_tree(api, branch)
+    if expected_config is not None:
+        snapshot, sha = load_json(api, head, CONFIG_PATH)
+        if (sha and snapshot is None) or validated_config(snapshot) != expected_config:
+            raise RuntimeError("Cleanup rules changed during cleanup. Stopped before updating the branch.")
     # Protect ownership recorded by newly started builds using the same immutable
     # commit as the tree; a later branch change makes the non-force update fail.
     current_manifests = list_manifests(api, branch, ref=head)
@@ -946,7 +1026,9 @@ def cleanup_tree(
     manifests = current_manifests
     candidates = [manifest for run_id, manifest in manifests.items() if run_id in expired_ids]
     if not candidates:
-        return 0, []
+        return CleanupResult("", [], [], set())
+    deleted_run_ids = sorted(set(deleted_run_ids or []) & manifests.keys() & expired_ids)
+    deleted_run_numbers = {key: number for key, number in (deleted_run_numbers or {}).items() if key in deleted_run_ids}
     protected = [manifest for run_id, manifest in manifests.items() if run_id not in expired_ids]
     protected_sources = {
         safe_source_path(source["path"])
@@ -961,7 +1043,9 @@ def cleanup_tree(
     }
     deletions: dict[str, dict] = {}
     removed_data: list[str] = []
+    notify_paths: set[str] = set()
     for manifest in candidates:
+        wants_notice = manifest.get("notify_via_github", True) is True
         source = manifest.get("source")
         if isinstance(source, dict) and isinstance(source.get("path"), str):
             path, sha = safe_source_path(source["path"]), source.get("sha")
@@ -983,6 +1067,8 @@ def cleanup_tree(
             if path and trusted and not overlaps and item and item.get("type") == "tree" and item.get("sha") == sha:
                 deletions[path] = {"path": path, "mode": "040000", "type": "tree", "sha": None}
                 removed_data.append(path)
+                if wants_notice:
+                    notify_paths.add(path)
         for output in manifest.get("outputs", []):
             if not isinstance(output, dict):
                 continue
@@ -992,6 +1078,8 @@ def cleanup_tree(
                     and (path, sha) not in protected_outputs and item and item.get("type") == "blob" and item.get("sha") == sha):
                 deletions[path] = {"path": path, "mode": "100644", "type": "blob", "sha": None}
                 removed_data.append(path)
+                if wants_notice:
+                    notify_paths.add(path)
         manifest_path = manifest.get("_path")
         if isinstance(manifest_path, str) and current.get(manifest_path, {}).get("type") == "blob":
             deletions[manifest_path] = {"path": manifest_path, "mode": "100644", "type": "blob", "sha": None}
@@ -1028,13 +1116,13 @@ def cleanup_tree(
         deletions[LOG_PATH] = {"path": LOG_PATH, "mode": "100644", "type": "blob",
                                "content": json.dumps(cleanup_log, ensure_ascii=False, indent=2) + "\n"}
     if not deletions:
-        return 0, removed_data
+        return CleanupResult("", [], [], set())
     tree = api.request("POST", "/git/trees", {"base_tree": tree_sha, "tree": list(deletions.values())})
     created = api.request(
         "POST",
         "/git/commits",
         {
-            "message": f"Clean {len(candidates)} expired iOSForge build(s) [skip ci]",
+            "message": f"iOSForge 自动清理完成 · {len(candidates)} 项到期任务 [skip ci]",
             "tree": tree["sha"],
             "parents": [head],
         },
@@ -1042,9 +1130,14 @@ def cleanup_tree(
     ref_path = f"/git/refs/heads/{quote(branch, safe='')}"
     current_ref = api.request("GET", f"/git/ref/heads/{quote(branch, safe='')}")
     if not isinstance(current_ref, dict) or current_ref.get("object", {}).get("sha") != head:
-        raise RuntimeError("The branch changed during cleanup; no cleanup commit was applied. The next scheduled run will retry.")
-    api.request("PATCH", ref_path, {"sha": created["sha"], "force": False})
-    return data_deletions, removed_data
+        raise CleanupHeadChanged("The branch changed during cleanup; no cleanup commit was applied.")
+    try:
+        api.request("PATCH", ref_path, {"sha": created["sha"], "force": False})
+    except ApiError as error:
+        if error.status in {409, 422} and branch_head(api, branch) != head:
+            raise CleanupHeadChanged("The branch moved while publishing cleanup.") from error
+        raise
+    return CleanupResult(created["sha"], removed_data, deleted_run_ids, notify_paths.intersection(removed_data))
 
 
 def clean_registered(api: GitHubApi, repository: str, branch: str, current_run_id: str) -> None:
@@ -1137,28 +1230,44 @@ def clean_registered(api: GitHubApi, repository: str, branch: str, current_run_i
             errors.append(f"Run {run_id}: {error}")
     if ready_ids:
         removed_notifications += prune_build_notifications(api, branch, ready_ids)
-    changes, removed_data = cleanup_tree(api, branch, ready_ids, manifests,
-                                         cleanup_log=cleanup_log,
-                                         cleanup_run_id=int(current_run_id),
-                                         deleted_run_ids=deleted_run_ids,
-                                         deleted_run_numbers={run_id: receipt["run_number"] for run_id in deleted_run_ids
-                                                              if isinstance((receipt := manifests[run_id]["cleanup_pending"].get("result")), dict)
-                                                              and type(receipt.get("run_number")) is int},
-                                         completed_runs={run["id"]: run for run in runs if run.get("id") in ready_ids}) if ready_ids else (0, [])
+    result = CleanupResult("", [], [], set())
+    notice_status = ""
+    if ready_ids:
+        numbers = {run_id: receipt["run_number"] for run_id in deleted_run_ids
+                   if isinstance((receipt := manifests[run_id]["cleanup_pending"].get("result")), dict)
+                   and type(receipt.get("run_number")) is int}
+        for attempt in range(3):
+            try:
+                result = cleanup_tree(
+                    api, branch, ready_ids, manifests, cleanup_log=cleanup_log,
+                    cleanup_run_id=int(current_run_id), deleted_run_ids=deleted_run_ids,
+                    deleted_run_numbers=numbers, completed_runs=runs_by_id, expected_config=config,
+                )
+                break
+            except CleanupHeadChanged:
+                if attempt == 2:
+                    raise
+                print("Branch moved. Rechecking settings, manifests and file ownership before retrying cleanup.")
+                time.sleep(1 << attempt)
+        if not errors:
+            notice_status = notify_cleanup(api, config, result, manifests, numbers)
+            if notice_status:
+                print(f"GitHub cleanup notification: {notice_status}.")
     stopped = stop_cleanup_if_idle(api, branch)
     remaining = len(list_manifests(api, branch))
     if errors:
         raise RuntimeError("Cleanup will retry registered builds: " + "; ".join(errors))
     record_cleanup_check(api, branch, int(current_run_id),
-                         "cleaned" if ready_ids else "idle_stopped" if stopped else "waiting", remaining,
-                         f"本轮只清理到期编译任务及旧清理检查。当前清理检查 #{os.environ.get('IOSFORGE_RUN_NUMBER') or current_run_id} 是本轮记录，留待下次检查回收；网页发布和其他工作流记录不在编译清理范围。")
+                         "cleaned" if result.commit else "idle_stopped" if stopped else "waiting", remaining,
+                         f"本轮只清理到期编译任务及旧清理检查。当前清理检查 #{os.environ.get('IOSFORGE_RUN_NUMBER') or current_run_id} 是本轮记录，留待下次检查回收；网页发布和其他工作流记录不在编译清理范围。",
+                         notice_status=notice_status)
     if stopped:
         print("No managed iOSForge build remains. The cleanup timer is now stopped.")
     print(f"Sent {notifications} GitHub build notification(s).")
-    print(f"Deleted {len(deleted_run_ids)} Actions run record(s).")
+    print(f"Deleted {len(result.deleted_run_ids)} Actions run record(s).")
     print(f"Removed {removed_notifications} corresponding GitHub notification record(s).")
-    print(f"Applied {changes} repository deletion(s).")
-    for path in sorted(set(removed_data)):
+    print(f"Applied {len(result.removed_paths)} repository deletion(s).")
+    for path in result.removed_paths:
         print(f"- {path}")
 
 

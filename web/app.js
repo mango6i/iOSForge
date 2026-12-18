@@ -29,7 +29,7 @@ const uploadConsentDialog = $("#upload-consent-dialog");
 const uploadConsentDialogDescription = $("#upload-consent-dialog-description");
 const buildLogs = globalThis.IOSForgeLogs?.create({ onCleanupStatus: showCleanupRuntime });
 const cleanupConfigPath = ".github/iosforge-cleanup.json";
-const cleanupDefaults = Object.freeze({ version: 1, enabled: true, delete_failed_runs: true, success_retention_minutes: 60, notify_via_github: true });
+const cleanupDefaults = Object.freeze({ version: 1, enabled: true, delete_failed_runs: true, success_retention_minutes: 60, notify_via_github: true, notify_cleanup: true });
 const preferencesKey = "iosforge.preferences.v1";
 
 const state = { token: "", repo: null, branch: "main", runId: null, busy: false, cleanupBusy: false, phase: "idle", artifacts: [], history: [], projects: [], cleanupSha: "" };
@@ -297,6 +297,7 @@ function showCleanupRuntime(runtime) {
   if (runtime.error) { label.textContent = "后台：状态暂时无法读取"; return; }
   label.textContent = !runtime.enabled ? "后台：已停用"
     : runtime.pending ? "后台：正在检查"
+    : runtime.retry ? "后台：上次检查失败，保存规则可重新检查"
     : runtime.workflowState.startsWith("disabled") ? "后台：已停止，等待新构建"
     : "后台：定时检查已开启";
 }
@@ -341,11 +342,18 @@ function cleanupConfig(value) {
     config.enabled = value.enabled === true;
     config.delete_failed_runs = value.delete_failed_runs === true;
     config.notify_via_github = value.notify_via_github === true;
+    config.notify_cleanup = value.notify_cleanup === undefined ? config.notify_via_github : value.notify_cleanup === true;
     const minutes = Number.isSafeInteger(value.success_retention_minutes) ? value.success_retention_minutes
       : Number.isSafeInteger(value.success_retention_days) ? value.success_retention_days * 1440 : 60;
     config.success_retention_minutes = Math.min(525600, Math.max(0, minutes));
   }
   return config;
+}
+
+function cleanupNotificationSummary(config) {
+  const build = config.notify_via_github ? "构建结果通知已开启" : "构建结果通知已关闭";
+  const cleanup = config.notify_cleanup ? "清理完成通知已开启" : "清理完成通知已关闭";
+  return build + "，" + cleanup + "。仅实际删除构建记录、源码或产物时发送清理通知。邮件由 GitHub 按账户设置投递。";
 }
 
 function cachedCleanupConfig() {
@@ -375,6 +383,7 @@ function showCleanupConfig(value) {
   $("#cleanup-enabled").checked = config.enabled;
   $("#cleanup-failed").checked = config.delete_failed_runs;
   $("#cleanup-notify").checked = config.notify_via_github;
+  $("#cleanup-notify-done").checked = config.notify_cleanup;
   const minutes = config.success_retention_minutes;
   if (minutes === 0) { setCleanupUnit("immediate"); $("#cleanup-value").value = "1"; }
   else if (minutes % 1440 === 0) { setCleanupUnit("day"); $("#cleanup-value").value = String(minutes / 1440); }
@@ -418,7 +427,7 @@ async function loadCleanupSettings() {
     const config = showCleanupConfig(JSON.parse(decodeGitHubText(item.content)));
     state.cleanupSha = item.sha || "";
     rememberCleanupConfig(config, state.cleanupSha);
-    setCleanupState(config.enabled ? "success" : "", config.enabled ? "已启用" : "已停用", `独立后台规则已读取。没有任务时保持空闲；检测到新构建后自动执行。失败任务${config.delete_failed_runs ? "完成后立即清理" : "保留"}；成功任务保留 ${cleanupRetentionLabel(config.success_retention_minutes)}。${config.notify_via_github ? "结果通过 GitHub Issue 通知。" : "GitHub 结果通知已关闭。"}`);
+    setCleanupState(config.enabled ? "success" : "", config.enabled ? "已启用" : "已停用", `独立后台规则已读取。没有任务时保持空闲；检测到新构建后自动执行。失败任务${config.delete_failed_runs ? "完成后立即清理" : "保留"}；成功任务保留 ${cleanupRetentionLabel(config.success_retention_minutes)}。${cleanupNotificationSummary(config)}`);
   } catch (error) {
     if (!current()) return;
     if (error?.status !== 404) throw error;
@@ -448,7 +457,7 @@ async function loadPublicCleanupSettings() {
     const config = showCleanupConfig(JSON.parse(decodeGitHubText(item.content)));
     state.cleanupSha = item.sha || "";
     rememberCleanupConfig(config, state.cleanupSha);
-    setCleanupState(config.enabled ? "success" : "", config.enabled ? "规则已启用" : "已停用", `已自动读取仓库中的真实设置。没有待管理构建时定时器会停止；下一次构建会自动开启并检查。失败任务${config.delete_failed_runs ? "完成后立即清理" : "保留"}；成功任务保留 ${cleanupRetentionLabel(config.success_retention_minutes)}。${config.notify_via_github ? "结果通过 GitHub Issue 通知。" : "GitHub 结果通知已关闭。"}`);
+    setCleanupState(config.enabled ? "success" : "", config.enabled ? "规则已启用" : "已停用", `已自动读取仓库中的真实设置。没有待管理构建时定时器会停止；下一次构建会自动开启并检查。失败任务${config.delete_failed_runs ? "完成后立即清理" : "保留"}；成功任务保留 ${cleanupRetentionLabel(config.success_retention_minutes)}。${cleanupNotificationSummary(config)}`);
   } catch {
     if (sequence === cleanupPreviewSequence && key === currentCleanupKey() && !cachedCleanupConfig()) resetCleanupSettings("网络暂时无法读取公开配置；规则仍在 GitHub 后台运行。可稍后刷新，或填写 Token 后点“检查我的仓库”核对。");
   }
@@ -1193,7 +1202,7 @@ function editCleanupControls() {
   updateCleanupControls();
   setCleanupState("", "待保存", "设置已修改，点击“保存后台规则”后生效；尚未保存的调整不会改变仓库中的后台规则。");
 }
-document.querySelectorAll('input[name="cleanup-unit"], #cleanup-enabled, #cleanup-failed, #cleanup-notify').forEach(input => input.addEventListener("change", editCleanupControls));
+document.querySelectorAll('input[name="cleanup-unit"], #cleanup-enabled, #cleanup-failed, #cleanup-notify, #cleanup-notify-done').forEach(input => input.addEventListener("change", editCleanupControls));
 $("#cleanup-value").addEventListener("input", editCleanupControls);
 async function enableCleanupWorkflow(request = github, base = repoBase()) {
   const path = `${base}/actions/workflows/cleanup.yml`;
@@ -1224,6 +1233,7 @@ $("#save-cleanup").addEventListener("click", async () => {
     version: 1, enabled: $("#cleanup-enabled").checked,
     delete_failed_runs: $("#cleanup-failed").checked,
     success_retention_minutes: minutes, notify_via_github: $("#cleanup-notify").checked,
+    notify_cleanup: $("#cleanup-notify-done").checked,
   };
   state.cleanupBusy = true; updateCleanupControls();
   $("#save-cleanup").textContent = "正在保存…";
@@ -1274,7 +1284,7 @@ $("#save-cleanup").addEventListener("click", async () => {
     if (!sameScope()) return;
     $("#cleanup-runtime").textContent = config.enabled ? "后台：已请求检查，等待结果" : "后台：已停用";
     buildLogs?.connect?.({ base, repoName: `${repo.owner}/${repo.name}`, branch, token });
-    const notification = config.notify_via_github ? "成功和失败会写入 GitHub 通知 Issue；账户启用 Email 后由 GitHub 发信。" : "GitHub 结果通知已关闭。";
+    const notification = cleanupNotificationSummary(config);
     const schedule = config.enabled ? `构建结束触发检查，短保留时间等到期后复查；每 10 分钟巡检兜底${dispatched ? "，并已提交检查" : ""}。GitHub 排队可能延迟，并非精确到秒的定时器` : "当前分支已停用自动清理";
     const idle = config.enabled ? "仓库各分支都没有待管理构建时，定时器会停止。" : "";
     setCleanupState(config.enabled ? "success" : "", config.enabled ? "规则已启用" : "已停用", `${schedule}；${idle}失败任务${config.delete_failed_runs ? "完成后立即清理" : "保留"}；成功任务保留 ${cleanupRetentionLabel(minutes)}。${notification}`);

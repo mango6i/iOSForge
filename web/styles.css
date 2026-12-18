@@ -211,6 +211,8 @@ input:not([type="radio"]):not([type="checkbox"]):not([type="file"]):focus { bord
 .cleanup-runtime { margin: 4px 0 6px; color: var(--subtle); font-size: .6875rem; line-height: 1.5; }
 .cleanup-history-hint { margin-bottom: 0; }
 .cleanup-controls { display: grid; gap: 5px; margin-top: 9px; }
+.cleanup-notifications { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.cleanup-notifications .cleanup-switch { white-space: nowrap; }
 .cleanup-switch, .cleanup-retention { display: flex; align-items: center; gap: 7px; color: #46617d; font-size: .75rem; line-height: 1.45; }
 .cleanup-switch { min-height: 24px; padding: 2px 5px; border-radius: 6px; transition: background .16s ease; }
 .cleanup-switch:hover { background: #eaf3ff; }

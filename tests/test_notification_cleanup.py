@@ -2,7 +2,7 @@ import copy
 import importlib.util
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location('notification_cleanup', Path(__file__).resolve().parents[1] / '.github/scripts/cleanup.py')
 c = importlib.util.module_from_spec(spec)
@@ -106,6 +106,77 @@ class NotificationCleanupTests(unittest.TestCase):
         api.reason = "Secondary rate limit"
         with self.assertRaisesRegex(c.ApiError, "rate limit"):
             c.prune_build_notifications(api, 'main')
+
+
+class CleanupCompletionTests(unittest.TestCase):
+    commit = 'c' * 40
+    project, output = 'sources/Demo', 'sources/Download/Demo.ipa'
+
+    def setUp(self):
+        self.api = Mock(repository='owner/Build')
+        self.posted = {'id': 9, 'commit_id': self.commit, 'user': BOT}
+        self.api.request.return_value = self.posted
+        self.config = dict(c.DEFAULT_CONFIG, notify_via_github=False, notify_cleanup=True)
+        self.paths = [self.project, self.output]
+        self.result = c.CleanupResult(self.commit, self.paths, [5, 6], set(self.paths))
+        self.manifests = {5: {}, 6: {'notify_via_github': False}}
+
+    def send(self, result=None):
+        return c.notify_cleanup(self.api, self.config, result or self.result, self.manifests, {5: 88, 6: 89})
+
+    def test_old_preferences_and_independent_switches(self):
+        self.assertTrue(c.validated_config(None)['notify_cleanup'])
+        for flag in (False, True):
+            self.assertIs(c.validated_config({'notify_via_github': flag})['notify_cleanup'], flag)
+            explicit = c.validated_config({'notify_via_github': flag, 'notify_cleanup': not flag})
+            self.assertIs(explicit['notify_cleanup'], not flag)
+        self.assertFalse(c.validated_config({'notify_cleanup': 'false'})['notify_cleanup'])
+
+    def test_one_summary_on_the_committed_batch_only(self):
+        self.assertEqual(self.send(), 'posted')
+        self.api.request.assert_called_once()
+        method, path, payload = self.api.request.call_args.args
+        self.assertEqual((method, path), ('POST', f'/commits/{self.commit}/comments'))
+        body = payload['body']
+        for expected in ['@owner', '自动清理完成', '#88', '构建记录 1 条', '源码目录 1 个', '产物 1 个', '北京时间']:
+            self.assertIn(expected, body)
+        self.assertNotIn('Demo', body)
+        self.assertNotIn('#89', body)
+        self.assertEqual(body.count('@'), 1)
+
+    def test_no_message_for_empty_failed_or_silent_batches(self):
+        self.assertFalse(self.send(self.result._replace(commit='')))
+        self.assertFalse(self.send(c.CleanupResult(self.commit, [], [], set())))
+        self.assertEqual(self.send(self.result._replace(deleted_run_ids=[6], notify_paths=set())), 'muted')
+        self.config['notify_cleanup'] = False
+        self.assertEqual(self.send(), 'disabled')
+        self.api.request.assert_not_called()
+
+    def test_preserved_files_are_not_reported_as_deleted(self):
+        self.assertEqual(self.send(c.CleanupResult(self.commit, [], [5], set())), 'posted')
+        self.assertIn('源码目录 0 个、产物 0 个', self.api.request.call_args.args[2]['body'])
+        self.assertEqual(self.send(c.CleanupResult(self.commit, [self.output], [], {self.output})), 'posted')
+        self.assertIn('构建记录 0 条、源码目录 0 个、产物 1 个', self.api.request.call_args.args[2]['body'])
+
+    def test_ambiguous_response_checks_the_bot_comment_without_a_second_post(self):
+        def request(method, path, data=None):
+            if method == 'POST':
+                self.posted.update(data)
+                raise TimeoutError()
+            return [self.posted]
+        self.api.request.side_effect = request
+        self.assertEqual(self.send(), 'posted')
+        self.assertEqual([x.args[0] for x in self.api.request.call_args_list], ['POST', 'GET'])
+        self.posted['user'] = {'login': 'other'}
+        self.assertEqual(self.send(), 'unconfirmed')
+        self.api.request.side_effect = c.ApiError(403, 'not allowed')
+        self.assertEqual(self.send(), 'unconfirmed')
+
+    def test_daily_journal_only_marks_the_latest_batch_for_this_check(self):
+        log = {'entries': [{'cleanup_run_id': 7}, {'cleanup_run_id': 7}, {'cleanup_run_id': 8}]}
+        with patch.object(c, 'daily_cleanup_log', return_value=(log, False)), patch.object(c, 'save_cleanup_log'):
+            c.record_cleanup_check(self.api, 'main', 7, 'cleaned', notice_status='posted')
+        self.assertEqual([item.get('cleanup_notice') for item in log['entries']], [None, 'posted', None])
 
 
 if __name__ == '__main__':

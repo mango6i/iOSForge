@@ -1,6 +1,37 @@
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const app = fs.readFileSync(require('node:path').join(__dirname, '../web/app.js'), 'utf8');
 const source = app.slice(app.indexOf('async function removeRunDiagnostics('), app.indexOf('$("#delete-selected-runs").addEventListener'));
+function checkCleanupNotifications() {
+  const context = vm.createContext({});
+  vm.runInContext(app.match(/^const cleanupDefaults = .*;$/m)[0] + '\n' +
+    app.slice(app.indexOf('function cleanupConfig('), app.indexOf('function cachedCleanupConfig(')), context);
+  assert.equal(context.cleanupConfig(null).notify_cleanup, true);
+  for (const value of [false, true]) {
+    assert.equal(context.cleanupConfig({ notify_via_github: value }).notify_cleanup, value);
+    const config = context.cleanupConfig({ notify_via_github: value, notify_cleanup: !value });
+    assert.equal(config.notify_cleanup, !value);
+    assert.equal(config.notify_via_github, value);
+    assert(context.cleanupNotificationSummary(config).includes(value ? '清理完成通知已关闭' : '清理完成通知已开启'));
+  }
+  const logs = fs.readFileSync(require('node:path').join(__dirname, '../web/build-logs.js'), 'utf8');
+  const entries = ['posted', 'disabled', 'muted', 'unconfirmed', undefined].map((cleanup_notice, i) => ({
+    cleanup_run_id: 1, cleanup_notice, timestamp: String(i), deleted_run_ids: [i],
+  }));
+  const viewer = vm.createContext({ cleanupRecord: { entries }, cleanupChecks: () => [], exactTime: s => s, cleanupError: '' });
+  vm.runInContext(logs.slice(logs.indexOf('function cleanupSections('), logs.indexOf('function sections(')), viewer);
+  const all = viewer.cleanupSections(false)[0][1];
+  for (const msg of ['GitHub 已发布清理完成通知', '清理完成通知已关闭', '均未开启通知', '未能确认 GitHub']) assert(all.includes(msg));
+  const errors = viewer.cleanupSections(true)[0][1];
+  assert(errors.includes('未能确认 GitHub') && !errors.includes('已发布清理完成通知'));
+  viewer.cleanupRecord.checks = [{ cleanup_run_id: 1, result: 'retry_pending', detail: 'The branch changed during cleanup; no cleanup commit was applied.' }];
+  viewer.cleanupChecks = () => [{ id: 1, status: 'completed', conclusion: 'failure' }];
+  viewer.clean = value => value || '';
+  viewer.context = {};
+  assert(viewer.cleanupSections(true).at(-1)[1].includes('本次没有提交文件删除'));
+  viewer.cleanupChecks = () => [{ id: 1, status: 'completed', conclusion: 'success' }];
+  entries.forEach(item => { item.actions_runs_deleted = 1; });
+  assert(viewer.cleanupSections(false).at(-1)[1].includes('任务记录 5 条'));
+}
 async function checkSavedAttempt() {
   const base = '/repos/owner/Private', branch = 'main';
   const target = { id: 9, repository: 'owner/Private', head_branch: branch, archived: true, path: '.github/workflows/build.yml',
@@ -45,6 +76,7 @@ async function check(options = {}) {
   return { writes, reads, error };
 }
 (async () => {
+  checkCleanupNotifications();
   await checkSavedAttempt();
   const normal = await check(); assert.equal(normal.writes.length, 1); assert(!normal.error);
   assert.equal(normal.writes[0].source.path, 'sources/工程'); assert.equal(normal.writes[0].outputs[0].path, 'keep.deb'); assert(!('diagnostics' in normal.writes[0]));

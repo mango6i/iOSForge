@@ -92,7 +92,7 @@ class ResultReceipts(unittest.TestCase):
         manifests = {8: dict(manifest, _path=path)}
         runs = [run]
         journal = {"version": 1, "entries": []}
-        config = dict(c.DEFAULT_CONFIG, notify_via_github=False)
+        config = dict(c.DEFAULT_CONFIG, notify_via_github=False, notify_cleanup=False)
         writes = []
 
         class Api:
@@ -147,7 +147,7 @@ class ResultReceipts(unittest.TestCase):
         api.repository = "owner/Private"
         api.request.side_effect = [run, dict(run, run_attempt=2, status="in_progress")]
         with patch.object(c, "daily_cleanup_log", return_value=({"entries": []}, False)), \
-             patch.object(c, "load_json", return_value=(dict(c.DEFAULT_CONFIG, notify_via_github=False), "")), \
+             patch.object(c, "load_json", return_value=(dict(c.DEFAULT_CONFIG, notify_via_github=False, notify_cleanup=False), "")), \
              patch.object(c, "list_manifests", return_value={8: dict(manifest, _path="meta")}), \
              patch.object(c, "list_runs", return_value=[run]), \
              patch.object(c, "prune_cleanup_history", return_value=[]), \
@@ -176,8 +176,9 @@ class ResultReceipts(unittest.TestCase):
                 with patch.object(c, "branch_tree", return_value=("head", "tree", entries)), \
                      patch.object(c, "list_manifests", return_value=manifests), \
                      patch.object(c, "source_snapshot", return_value={"path": project, "sha": historical_sha}):
-                    changes, _ = c.cleanup_tree(api, "main", {8}, manifests, completed_runs={8: {"head_sha": "commit"}})
-                self.assertEqual(changes, 0)
+                    result = c.cleanup_tree(api, "main", {8}, manifests, completed_runs={8: {"head_sha": "commit"}})
+                self.assertEqual(result.removed_paths, [])
+                self.assertFalse(result.notify_paths)
                 tree = api.request.call_args_list[0].args[2]["tree"]
                 self.assertEqual([entry["path"] for entry in tree], ["meta"])
 

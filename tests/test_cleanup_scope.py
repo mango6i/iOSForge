@@ -95,9 +95,10 @@ class CleanupScopeTests(unittest.TestCase):
 
         api.request.side_effect = request
         with patch.object(cleanup, "list_manifests", return_value={41: after}):
-            count, removed = cleanup.cleanup_tree(api, "main", {41}, {41: before})
-        self.assertEqual(count, 2)
-        self.assertEqual(set(removed), {source, output})
+            result = cleanup.cleanup_tree(api, "main", {41}, {41: before})
+        self.assertEqual(result.commit, "new")
+        self.assertEqual(set(result.removed_paths), {source, output})
+        self.assertEqual(result.notify_paths, {source, output})
         self.assertEqual({item["path"] for item in writes[0][2]["tree"]}, {source, output, path})
         self.assertEqual(writes[-1], ("PATCH", "/git/refs/heads/main", {"sha": "new", "force": False}))
 
@@ -116,6 +117,67 @@ class CleanupScopeTests(unittest.TestCase):
                 cleanup.cleanup_tree(api, "main", {41}, {41: old})
         read.assert_called_once_with(api, "main", ref="head")
         api.request.assert_not_called()
+
+    def test_branch_race_retries_only_git_and_notifies_once_after_publish(self):
+        for interrupted, later, expected in [(False, False, 1), (True, False, 0), (False, True, 0)]:
+            with self.subTest(interrupted=interrupted, later=later):
+                self.exercise_retry(interrupted, later, expected)
+
+    def exercise_retry(self, interrupted, changed_rules, expected):
+        api = Mock(repository="owner/Private")
+        run = dict(id=8, run_number=88, path=".github/workflows/build.yml", head_sha="src",
+                   run_attempt=1, conclusion="failure", status="completed")
+        config = dict(cleanup.DEFAULT_CONFIG, notify_via_github=False, notify_cleanup=True)
+        path, src, out = ".github/iosforge-runs/8.json", "sources/P", "sources/Download/A.deb"
+        item = dict(run_id=8, branch="main", source={"path": src, "sha": "old"}, source_head_sha="src",
+                    outputs=[{"path": out, "sha": "binary"}], _path=path)
+        batches, events = [], []
+        def snapshot(*args):
+            revision = len(batches)
+            return str(revision), "root", {path: blob(path, "saved"), out: blob(out, "binary"),
+                                           src: tree(src, "new" if revision else "old")}
+        def config_at_ref(_api, ref, _path):
+            return (dict(config, enabled=False) if changed_rules and ref == "1" else config), "cfg"
+        def request(method, endpoint, data=None, **kw):
+            if endpoint == "/actions/runs/8":
+                if method == "DELETE":
+                    events.append("delete")
+                return run
+            if endpoint == "/git/trees":
+                batches.append({x["path"] for x in data["tree"]})
+                return {"sha": "next"}
+            if endpoint == "/git/commits":
+                return {"sha": str(len(batches)) * 40}
+            if endpoint == "/git/ref/heads/main":
+                return {"object": {"sha": str(len(batches)) if interrupted or len(batches) == 1 else "1"}}
+            if endpoint == "/git/refs/heads/main":
+                self.assertEqual(data, {"sha": "2" * 40, "force": False})
+                events.append("publish")
+                return {}
+            self.assertEqual((method, endpoint), ("POST", "/commits/" + "2" * 40 + "/comments"))
+            events.append("notify")
+            self.assertIn("源码目录 0 个、产物 1 个", data["body"])
+            self.assertIn("#88", data["body"])
+            return {"id": 23, "commit_id": "2" * 40}
+        api.request.side_effect = request
+        with patch.object(cleanup, "daily_cleanup_log", side_effect=lambda *a: ({"entries": []}, False)), \
+             patch.object(cleanup, "load_json", side_effect=config_at_ref), \
+             patch.object(cleanup, "list_manifests", return_value={8: item}), \
+             patch.object(cleanup, "list_runs", return_value=[run]), patch.object(cleanup, "save_json"), \
+             patch.object(cleanup, "prune_cleanup_history", return_value=[]), \
+             patch.object(cleanup, "prune_build_notifications", return_value=0), \
+             patch.object(cleanup, "stop_cleanup_if_idle"), patch.object(cleanup.time, "sleep"), \
+             patch.object(cleanup, "branch_tree", side_effect=snapshot), patch.object(cleanup, "record_cleanup_check") as save:
+            if interrupted or changed_rules:
+                with self.assertRaisesRegex(RuntimeError, "branch changed|rules changed"):
+                    cleanup.clean_registered(api, api.repository, "main", "93")
+                self.assertEqual(len(batches), 3 if interrupted else 1)
+            else:
+                cleanup.clean_registered(api, api.repository, "main", "93")
+                self.assertEqual(save.call_args.kwargs["notice_status"], "posted")
+                self.assertIn(src, batches[0])
+                self.assertNotIn(src, batches[1])
+        self.assertEqual(events, ["delete", "publish", "notify"] if expected else ["delete"])
 
 
 if __name__ == "__main__":
