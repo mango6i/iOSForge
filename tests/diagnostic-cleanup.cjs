@@ -39,6 +39,33 @@ function checkCleanupNotifications() {
   assert(checks.slice(checks.indexOf('#94')).includes('GitHub 已发布清理完成通知'));
   assert(!viewer.cleanupSections(true).at(-1)[1].includes('#94'));
 }
+async function checkCleanupPreview() {
+  let resolvePublic, resolvePrivate, previews = 0, rendered = [];
+  const c = vm.createContext({
+    state: {branch:'main', token:''}, tokenInput: {value:''}, repoInput: {value:'owner/Build'}, branchInput: {value:'main'},
+    cleanupPreviewSequence: 0, cleanupConfigPath: '.github/iosforge-cleanup.json', buildLogs: null,
+    repoBase: () => '/repos/owner/Build', parseRepo: () => ({owner:'owner',name:'Build'}), currentCleanupKey: () => 'owner/build@main',
+    setCleanupState() {}, rememberCleanupConfig() {}, cachedCleanupConfig: () => null,
+    resetCleanupSettings: () => rendered.push('reset'), showCleanupConfig: value => { rendered.push(value.success_retention_minutes); return value; },
+    cleanupRetentionLabel: String, cleanupNotificationSummary: () => '', encodePath: s => s, decodeGitHubText: s => s,
+    fetch: () => { previews++; return new Promise(resolve => { resolvePublic = resolve; }); },
+    github: () => new Promise(resolve => { resolvePrivate = resolve; }),
+  });
+  vm.runInContext(app.slice(app.indexOf('async function loadCleanupSettings('), app.indexOf('function schedulePublicCleanupSettings(')), c);
+  const publicRead = c.loadPublicCleanupSettings();
+  c.state.token = c.tokenInput.value = 'fixture';
+  const privateRead = c.loadCleanupSettings();
+  await c.loadPublicCleanupSettings();
+  assert.equal(previews, 1, 'a scheduled preview cannot displace the verified settings');
+  resolvePublic({ ok: false }); await publicRead;
+  resolvePrivate({ content: JSON.stringify({ enabled: true, success_retention_minutes: 2 }) }); await privateRead;
+  assert.deepEqual(rendered, [2]);
+  c.state.token = c.tokenInput.value = '';
+  const late = c.loadPublicCleanupSettings();
+  c.tokenInput.value = 'another fixture';
+  resolvePublic({ok:true, json:async () => ({content: JSON.stringify({success_retention_minutes: 60})})});
+  await late; assert.deepEqual(rendered, [2], 'late anonymous response is ignored even before token detection');
+}
 async function checkCleanupView() {
   const project = { path: 'sources/Demo', name: 'Demo', sha: 'old' };
   const output = { path: 'sources/Download/Demo.ipa', sha: 'old' };
@@ -123,6 +150,7 @@ async function check(options = {}) {
 }
 (async () => {
   checkCleanupNotifications();
+  await checkCleanupPreview();
   await checkCleanupView();
   await checkSavedAttempt();
   const normal = await check(); assert.equal(normal.writes.length, 1); assert(!normal.error);

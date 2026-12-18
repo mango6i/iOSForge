@@ -104,8 +104,10 @@ async function main() {
   const runMeta = {}, artifactList = {}, downloadMessage = {};
   let listCleared = false;
   const view = vm.createContext({ state: viewState, runMeta, artifactList, downloadMessage, $: () => ui,
+    cleanupPreviewTimer: 42, cleanupPreviewSequence: 3, clearTimeout: timer => assert.equal(timer, 42),
     artifacts: { replaceChildren: () => { listCleared = true; } }, setStatus() {}, resetProjects() {}, resetCleanupSettings() {} });
   vm.runInContext(invalidationCode + 'invalidateWorkspace()', view);
+  assert.equal(view.cleanupPreviewSequence, 4, 'outstanding cleanup previews are invalidated with the workspace');
   assert.equal(viewState.runId, null);
   assert.equal(viewState.artifacts.length, 0);
   assert(listCleared && runMeta.hidden && artifactList.hidden && downloadMessage.hidden);

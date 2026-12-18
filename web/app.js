@@ -441,27 +441,31 @@ async function loadCleanupSettings() {
 }
 
 async function loadPublicCleanupSettings() {
-  if (state.cleanupBusy) return;
+  // A delayed host lookup or repository edit can finish after the authenticated
+  // read. Anonymous previews must never supersede a private workspace.
+  if (state.closed || state.cleanupBusy || tokenInput.value.trim()) return;
   const repo = parseRepo(repoInput.value), branch = branchInput.value.trim() || "main";
   if (!repo) return;
-  if (!tokenInput.value.trim()) buildLogs?.connect?.({ base: repoBase(repo), repoName: `${repo.owner}/${repo.name}`, branch, token: "" });
+  buildLogs?.connect?.({ base: repoBase(repo), repoName: `${repo.owner}/${repo.name}`, branch, token: "" });
   const key = currentCleanupKey(), sequence = ++cleanupPreviewSequence;
+  const current = () => sequence === cleanupPreviewSequence && !state.closed && !state.cleanupBusy
+    && !tokenInput.value.trim() && key === currentCleanupKey();
   if (!cachedCleanupConfig()) setCleanupState("", "读取中", "正在自动读取公开仓库中的后台清理设置…");
   try {
     const url = `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/contents/${encodePath(cleanupConfigPath)}?ref=${encodeURIComponent(branch)}`;
     const response = await fetch(url, { cache: "no-store", headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" } });
     if (!response.ok) {
-      if (sequence === cleanupPreviewSequence && key === currentCleanupKey() && !cachedCleanupConfig()) resetCleanupSettings("公开配置暂时无法自动读取；规则仍在 GitHub 后台运行。私有仓库请填写 Token 后点“检查我的仓库”核对。");
+      if (current() && !cachedCleanupConfig()) resetCleanupSettings("公开配置暂时无法自动读取。私有仓库请填写 Token 后点“检查我的仓库”核对。");
       return;
     }
     const item = await response.json();
-    if (sequence !== cleanupPreviewSequence || key !== currentCleanupKey()) return;
+    if (!current()) return;
     const config = showCleanupConfig(JSON.parse(decodeGitHubText(item.content)));
     state.cleanupSha = item.sha || "";
     rememberCleanupConfig(config, state.cleanupSha);
     setCleanupState(config.enabled ? "success" : "", config.enabled ? "规则已启用" : "已停用", `已自动读取仓库中的真实设置。没有待管理构建时定时器会停止；下一次构建会自动开启并检查。失败任务${config.delete_failed_runs ? "完成后立即清理" : "保留"}；成功任务保留 ${cleanupRetentionLabel(config.success_retention_minutes)}。${cleanupNotificationSummary(config)}`);
   } catch {
-    if (sequence === cleanupPreviewSequence && key === currentCleanupKey() && !cachedCleanupConfig()) resetCleanupSettings("网络暂时无法读取公开配置；规则仍在 GitHub 后台运行。可稍后刷新，或填写 Token 后点“检查我的仓库”核对。");
+    if (current() && !cachedCleanupConfig()) resetCleanupSettings("网络暂时无法读取公开配置。可稍后刷新，或填写 Token 后点“检查我的仓库”核对。");
   }
 }
 
@@ -472,6 +476,8 @@ function schedulePublicCleanupSettings() {
 }
 
 function invalidateWorkspace() {
+  clearTimeout(cleanupPreviewTimer);
+  cleanupPreviewSequence++;
   state.workspace = null;
   state.updates?.reset();
   const hadBuildView = state.runId || state.artifacts.length;
@@ -1189,6 +1195,7 @@ tokenInput.addEventListener("input", () => {
 });
 $("#check-workspace").addEventListener("click", async () => {
   if (state.busy) return;
+  globalThis.clearTimeout?.(tokenDetectionTimer);
   const repo = parseRepo(repoInput.value), token = tokenInput.value.trim();
   if (!token) { $("#workspace-status").textContent = "请先粘贴自己的 GitHub Token。"; return; }
   if (!repo && globalThis.IOSForgeRepositories) { await detectTokenRepository(); return; }
@@ -2232,9 +2239,10 @@ resetCleanupSettings();
 globalThis.window?.addEventListener?.("load", async () => {
   pageLoaded = true;
   state.updates?.check();
-  const repo = repoInput.value, branch = branchInput.value;
+  const repo = repoInput.value, branch = branchInput.value, preview = cleanupPreviewSequence;
   const identity = await globalThis.IOSForgeHosting?.read();
-  if (identity && !state.busy && !state.closed && !tokenInput.value && repoInput.value === repo && branchInput.value === branch) applyHostingIdentity(identity);
+  if (state.closed || tokenInput.value.trim() || preview !== cleanupPreviewSequence || repoInput.value !== repo || branchInput.value !== branch) return;
+  if (identity && !state.busy) applyHostingIdentity(identity);
   loadPublicCleanupSettings();
 });
 globalThis.window?.addEventListener?.("pagehide", () => { state.closed = true; state.token = ""; tokenInput.value = ""; selectedSource = null; selectedRuns.clear(); invalidateWorkspace(); });
